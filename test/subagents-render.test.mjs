@@ -14,6 +14,8 @@ test("call line shows the action and its targets", () => {
   assert.equal(plain(renderCallLine({ action: "wait", all: true }, theme)), "subagents wait all");
   assert.equal(plain(renderCallLine({ action: "wait", names: ["a", "b"], all: true }, theme)), "subagents wait a, b (all)");
   assert.equal(plain(renderCallLine({ action: "stop", names: ["a"] }, theme)), "subagents stop a");
+  assert.equal(plain(renderCallLine({ action: "stop", name: "a" }, theme)), "subagents stop a");
+  assert.equal(plain(renderCallLine({ action: "wait", name: "a", names: ["b"] }, theme)), "subagents wait b");
   assert.equal(plain(renderCallLine({ action: "list" }, theme)), "subagents list");
 });
 

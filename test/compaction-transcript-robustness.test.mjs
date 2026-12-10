@@ -8,6 +8,9 @@ import { Marked } from "@earendil-works/pi-tui";
 import compactionTranscript, { RETAINED_SNAPSHOTS } from "../extensions/compaction-transcript/index.ts";
 import { renderTranscript, serializeActiveBranch } from "../extensions/compaction-transcript/render.ts";
 
+// Tests may run inside a subagent, which sets PI_SUBAGENT=1 for its own process.
+delete process.env.PI_SUBAGENT;
+
 const header = { type: "session", version: 3, id: "unicode-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/fixture" };
 const user = { type: "message", id: "user1", parentId: null, timestamp: header.timestamp,
   message: { role: "user", content: "Original question", timestamp: 1 } };

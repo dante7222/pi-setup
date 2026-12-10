@@ -1,17 +1,24 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import type { Usage } from "@earendil-works/pi-ai";
+import { truncateBody } from "./report.ts";
 import { RpcProcess, RpcTimeoutError, type Invocation, type RpcEvent } from "./rpc.ts";
-import { expandHome, NAME, rpcArgs, systemPrompt, type Task } from "./tasks.ts";
+import { busyName, expandHome, NAME, rpcArgs, systemPrompt, THINKING_LEVELS, type Task, type Thinking } from "./tasks.ts";
 
 export type WorkerState = "queued" | "running" | "idle" | "failed" | "stopped";
+
+export const MAX_EXPAND_CHARS = 32_000;
+export const MAX_RETAINED_SESSIONS = 30;
+export const MAX_SESSION_AGE_MS = 7 * 24 * 60 * 60_000;
 
 export interface Report {
   name: string;
   state: "done" | "failed" | "cancelled";
   text: string;
   error?: string;
-  /** Full report text on disk; one file per run. */
-  path: string;
+  /** Full report text on disk; one file per run. Absent if writing to disk failed. */
+  path?: string;
   /** Worker session; tells a replaced worker's reports from its same-name successor's. */
   sessionId: string;
   /** Delivery batch: one `run` call, or one `send` that started a new run. */
@@ -19,12 +26,18 @@ export interface Report {
   seconds: number;
   tokens: number;
   cost: number;
+  /** Physical provider/model and full Usage breakdown for `pi.appendUsage()`. */
+  provider?: string;
+  model?: string;
+  usage?: Usage;
   /** Absolute paths the run changed through edit/write. Absent in reports of a manager that predates it, adopted across /reload. */
   files?: readonly string[];
   /** Edited paths that subagents running at the same time also edited, with their names. */
   overlaps?: Record<string, string[]>;
   /** The run was asked to wrap up before its deadline. */
   partial?: boolean;
+  /** A later `run` reused the name before this report was delivered. */
+  replaced?: boolean;
 }
 
 export interface Limits {
@@ -55,7 +68,38 @@ export const DEFAULT_LIMITS: Limits = {
   maxIdle: 4, maxTurns: 150, wrapUpTurns: 10, closeGraceMs: 5000,
 };
 
-interface Usage { tokens: number; cost: number }
+interface RunTotals { tokens: number; cost: number }
+
+function emptyUsage(): Usage {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+}
+
+function finiteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function accumulateUsage(target: Usage, raw: Record<string, unknown> | undefined): { tokens: number; cost: number; context: number } {
+  const input = finiteNumber(raw?.input);
+  const output = finiteNumber(raw?.output);
+  const cacheRead = finiteNumber(raw?.cacheRead);
+  const cacheWrite = finiteNumber(raw?.cacheWrite);
+  // Pi's calculateContextTokens: totalTokens, else the sum of its parts.
+  const context = finiteNumber(raw?.totalTokens) || (input + output + cacheRead + cacheWrite);
+  const cost = raw?.cost as Record<string, unknown> | undefined;
+  const costTotal = finiteNumber(cost?.total);
+  target.input += input;
+  target.output += output;
+  target.cacheRead += cacheRead;
+  target.cacheWrite += cacheWrite;
+  target.totalTokens += context;
+  target.cost.input += finiteNumber(cost?.input);
+  target.cost.output += finiteNumber(cost?.output);
+  target.cost.cacheRead += finiteNumber(cost?.cacheRead);
+  target.cost.cacheWrite += finiteNumber(cost?.cacheWrite);
+  target.cost.total += costTotal;
+  // Billed tokens without cacheRead: totalTokens re-counts the cached prefix on every turn.
+  return { tokens: input + output + cacheWrite, cost: costTotal, context };
+}
 
 export class Worker {
   readonly task: Task;
@@ -66,23 +110,32 @@ export class Worker {
   closing: Promise<void> | undefined;
   /** Message for the next run; also collects messages sent while a run is ending. */
   pendingPrompt: string;
+  /** The current run's prompt until the child starts the run; a run that ends before that keeps it for the next one. */
+  unstarted: string | undefined;
   /** The child emitted agent_start for the current run (abort is effective only then). */
   runActive = false;
-  /** Steer prompts sent but not yet answered; one may start a run after settlement. */
-  steersInFlight = 0;
+  /** At most one steer prompt may be in flight per worker; concurrent `send`s queue locally. */
+  steerInFlight = false;
   /** A stop arrived while a steer was in flight: a run it starts is cancelled at once. */
   cancelNextStart: string | undefined;
   runs = 0;
   /** Delivery batch of the current or next run. */
   batch = 0;
-  tool: string | undefined;
+  /** Active tool executions keyed by toolCallId (Pi runs parallel tools concurrently). */
+  readonly activeTools = new Map<string, string>();
+  compacting = false;
+  /** Physical model observed in assistant responses (resolves virtual routers for context window & usage). */
+  responseModel: { provider: string; id: string } | undefined;
+  /** Effective thinking level, initialized from the task and updated if changed in the worker. */
+  thinking: Thinking | undefined;
   /** Tokens in the current context, from the latest response or compaction; survives runs. */
   contextTokens: number | undefined;
   runStarted = 0;
   /** Assistant messages of the current run. */
   turns = 0;
-  run: Usage = { tokens: 0, cost: 0 };
-  total: Usage = { tokens: 0, cost: 0 };
+  run: RunTotals = { tokens: 0, cost: 0 };
+  total: RunTotals = { tokens: 0, cost: 0 };
+  runUsage: Usage = emptyUsage();
   lastAssistant: Record<string, unknown> | undefined;
   /** Latest non-empty assistant text of the run, kept when a run is aborted. */
   lastText = "";
@@ -92,10 +145,6 @@ export class Worker {
   readonly pendingEdits = new Map<string, string>();
   /** The current run was steered to wrap up before its deadline or turn limit. */
   wrappedUp = false;
-  /** Acknowledgement that the wrap-up steer was processed, not merely written to stdin. */
-  wrapUpRequest: Promise<unknown> | undefined;
-  /** The previous run's wrap-up steer and queue clear must finish before another prompt. */
-  wrapUpCleanup: Promise<void> | undefined;
   report: Report | undefined;
   /** When the latest run ended; the widget shows finished workers briefly. */
   finishedAt: number | undefined;
@@ -109,6 +158,14 @@ export class Worker {
     this.task = task;
     this.sessionId = sessionId;
     this.pendingPrompt = task.task;
+    this.thinking = task.thinking;
+  }
+
+  get tool(): string | undefined {
+    if (this.compacting) return "compacting";
+    if (!this.activeTools.size) return undefined;
+    const names = [...this.activeTools.values()];
+    return names.length === 1 ? names[0] : `${names[names.length - 1]} (+${names.length - 1})`;
   }
 }
 
@@ -174,7 +231,12 @@ export class SubagentManager {
   /** Reports not yet consumed by `wait` or taken by the host for delivery. */
   readonly outbox: Report[] = [];
   private readonly queue: Worker[] = [];
+  /** Completed runs that edited files and may still overlap an active run. */
+  private readonly editHistory: Array<{ name: string; sessionId: string; started: number; finished: number; files: ReadonlySet<string> }> = [];
   private batches = 0;
+  private spawned = 0;
+  /** Every launched process until it is closed, also after its worker let go of it. */
+  private readonly processes = new Set<RpcProcess>();
   private readonly waiters = new Set<() => void>();
   private disposed = false;
   private readonly dir: string;
@@ -202,7 +264,7 @@ export class SubagentManager {
 
   /** Names that a new `run` may not take: workers that are queued, running, or may still start a run. */
   busyNames(): Set<string> {
-    return new Set([...this.workers.values()].filter((worker) => worker.state === "queued" || worker.state === "running" || worker.steersInFlight > 0).map((worker) => worker.task.name));
+    return new Set([...this.workers.values()].filter((worker) => worker.state === "queued" || worker.state === "running" || worker.steerInFlight).map((worker) => worker.task.name));
   }
 
   /** Start new workers. A finished worker with the same name is replaced; its session file stays on disk. */
@@ -210,7 +272,7 @@ export class SubagentManager {
     if (this.disposed) throw new Error("Subagents are shut down for this session.");
     const busy = this.busyNames();
     const clash = tasks.find((task) => busy.has(task.name));
-    if (clash) throw new Error(`Name "${clash.name}" is already in use.`);
+    if (clash) throw new Error(busyName(clash.name));
     // Before same-name workers are replaced: a task may cite the report of the worker it replaces.
     const expanded = tasks.map((task) => ({ ...task, task: this.expand(task.task) }));
     for (const task of expanded) {
@@ -220,10 +282,15 @@ export class SubagentManager {
       const rpc = old.rpc;
       old.rpc = undefined;
       if (rpc) void rpc.close();
+      // Delivered later, its reports would read as the new worker's. A cancellation only
+      // repeats what the parent asked for; the others are marked.
+      this.take((report) => report.sessionId === old.sessionId && report.state === "cancelled");
+      for (const report of this.outbox) if (report.sessionId === old.sessionId) report.replaced = true;
     }
     const batch = ++this.batches;
     const created = expanded.map((task) => {
-      const worker = new Worker(task, `sub-${task.name}-${Date.now().toString(36)}`);
+      // The counter keeps a name that is reused within one millisecond from reopening the old session.
+      const worker = new Worker(task, `sub-${task.name}-${Date.now().toString(36)}${(this.spawned++).toString(36)}`);
       worker.batch = batch;
       this.workers.set(task.name, worker);
       this.queue.push(worker);
@@ -235,7 +302,7 @@ export class SubagentManager {
   }
 
   /**
-   * Replace each `{report:name}` with that subagent's latest full report, so results pass
+   * Replace each `{report:name}` with that subagent's latest report, so results pass
    * between subagents without the parent reading and restating them.
    */
   expand(text: string): string {
@@ -243,7 +310,11 @@ export class SubagentManager {
       if (escaped) return match.slice(1);
       const report = this.workers.get(name)?.report;
       if (!report) throw new Error(`{report:${name}}: "${name}" has no finished report. For the literal text write \\{report:${name}}.`);
-      return `<report from="${name}">\n${report.text}\n</report>`;
+      const attrs = report.state === "done" ? `from="${name}"` : `from="${name}" state="${report.state}"`;
+      const errorLine = report.state !== "done" && report.error ? `error: ${report.error}` : "";
+      const body = report.text.length > MAX_EXPAND_CHARS ? truncateBody(report.text, MAX_EXPAND_CHARS, report.path) : report.text;
+      const inner = [errorLine, body].filter(Boolean).join("\n") || (report.state !== "done" ? "error: No report text." : "");
+      return `<report ${attrs}>\n${inner}\n</report>`;
     });
   }
 
@@ -264,22 +335,16 @@ export class SubagentManager {
     const worker = this.get(name);
     const text = this.expand(message);
     const append = () => { worker.pendingPrompt = [worker.pendingPrompt, text].filter(Boolean).join("\n\n"); };
-    // A queued worker, a run still starting (a second prompt could start a parallel
-    // run inside Pi's preflight), or a run already wrapping up/stopping takes the message next.
-    if (worker.state === "queued" || (worker.state === "running" && (!worker.runActive || worker.wrappedUp || worker.endReason || !worker.rpc?.alive))) {
-      append();
-      return "queued";
-    }
-    // An unanswered steer may be starting a run inside Pi's preflight, where a bare prompt
-    // is rejected as busy; this message runs after it is reconciled.
-    if (worker.state !== "running" && worker.steersInFlight > 0) {
+    // A queued worker, a worker with a steer already in flight (serialized per worker so
+    // parallel sends never collide), or a run still starting/wrapping/stopping queues locally.
+    if (worker.state === "queued" || worker.steerInFlight || (worker.state === "running" && (!worker.runActive || worker.wrappedUp || worker.endReason || !worker.rpc?.alive))) {
       append();
       return "queued";
     }
     if (worker.state === "running" && worker.rpc) {
       // A prompt with steer behaviour, unlike a bare steer, also starts a run when the
       // child settled before this arrived; the unsolicited agent_start is then tracked.
-      worker.steersInFlight++;
+      worker.steerInFlight = true;
       let started = false;
       // Buffered output can deliver this prompt's whole run (agent_start through
       // agent_settled) before the response is processed; that run is already tracked.
@@ -311,17 +376,18 @@ export class SubagentManager {
           worker.batch = ++this.batches;
           this.beginRun(worker);
           worker.runActive = false;
-          if (worker.cancelNextStart) worker.endReason = { state: "cancelled", error: worker.cancelNextStart };
+          const cancel = worker.cancelNextStart;
           worker.cancelNextStart = undefined;
+          if (cancel) this.end(worker, { state: "cancelled", error: cancel });
           this.hooks.changed();
         }
         return started ? "started" as const : "steered" as const;
       } finally {
-        worker.steersInFlight--;
+        worker.steerInFlight = false;
         // A started prompt's agent_start may arrive in a later stdout chunk; it consumes
         // the pending cancel then. Otherwise no run can come from it, so drop the cancel.
-        if (!started && !worker.steersInFlight && worker.state !== "running") worker.cancelNextStart = undefined;
-        if (!worker.steersInFlight && worker.state !== "running" && worker.state !== "queued") {
+        if (!started && worker.state !== "running") worker.cancelNextStart = undefined;
+        if (worker.state !== "running" && worker.state !== "queued") {
           // Messages sent while the steer was unanswered start the next run; otherwise
           // restore the idle shutdown the timer skipped meanwhile.
           if (worker.pendingPrompt && !this.disposed) this.enqueue(worker);
@@ -365,10 +431,10 @@ export class SubagentManager {
         stopped.push(name);
       } else if (worker.state === "running") {
         worker.pendingPrompt = "";
-        if (worker.steersInFlight) worker.cancelNextStart = reason;
+        if (worker.steerInFlight) worker.cancelNextStart = reason;
         this.end(worker, { state: "cancelled", error: reason });
         stopped.push(name);
-      } else if (worker.steersInFlight && worker.rpc) {
+      } else if (worker.steerInFlight && worker.rpc) {
         // Settled, but a steer prompt in flight may still start a run: cancel it on start.
         worker.cancelNextStart = reason;
         worker.pendingPrompt = "";
@@ -394,7 +460,7 @@ export class SubagentManager {
     // A named wait targets the current worker only; reports of a replaced same-name worker
     // stay for automatic delivery.
     const matches = (report: Report) => names.length === 0 || (names.includes(report.name) && this.workers.get(report.name)?.sessionId === report.sessionId);
-    const pending = () => [...this.workers.values()].filter((worker) => targets(worker) && (worker.state === "queued" || worker.state === "running" || worker.steersInFlight > 0)).map((worker) => worker.task.name);
+    const pending = () => [...this.workers.values()].filter((worker) => targets(worker) && (worker.state === "queued" || worker.state === "running" || worker.steerInFlight)).map((worker) => worker.task.name);
     const deadline = Date.now() + seconds * 1000;
     const satisfied = () => all ? !pending().length : this.outbox.some(matches) || !pending().length;
     while (!satisfied() && Date.now() < deadline && !signal?.aborted && !this.disposed) {
@@ -408,8 +474,12 @@ export class SubagentManager {
     return { reports: this.take(matches), pending: pending() };
   }
 
-  /** A report is ready for automatic delivery once no other run of its batch is queued or running. */
+  /**
+   * A report is ready for automatic delivery once no other run of its batch is queued
+   * or running. Failed reports deliver without waiting on slower siblings.
+   */
   isReady(report: Report): boolean {
+    if (report.state === "failed") return true;
     for (const worker of this.workers.values()) {
       if (worker.batch === report.batch && (worker.state === "queued" || worker.state === "running")) return false;
     }
@@ -430,17 +500,16 @@ export class SubagentManager {
   dispose(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.disposed = true;
-    const closing: Promise<void>[] = [];
     for (const worker of this.workers.values()) {
       clearTimers(worker);
       if (worker.state === "queued" || worker.state === "running") worker.state = "stopped";
-      const rpc = worker.rpc;
       worker.rpc = undefined;
-      if (rpc) closing.push(rpc.close());
     }
     this.queue.length = 0;
     this.wake();
-    return Promise.all(closing).then(() => {});
+    // Also a process that a stop, an idle shutdown or a reused name already detached and that
+    // is still closing: Pi exits next, and the exit hook's single SIGTERM does not end a shutdown.
+    return Promise.all([...this.processes].map((rpc) => rpc.close())).then(() => {});
   }
 
   private wake(): void {
@@ -472,17 +541,17 @@ export class SubagentManager {
   /** Close the worker's process after the idle period; `send` revives it from its session. */
   private armIdle(worker: Worker): void {
     const rpc = worker.rpc;
-    if (!rpc || worker.wrapUpCleanup) return;
+    if (!rpc) return;
     clearTimeout(worker.timer);
     worker.timer = timer(() => {
       // A steer in flight may be starting a run inside a slow preflight; it re-arms when answered.
-      if (worker.rpc !== rpc || worker.state === "running" || worker.state === "queued" || worker.steersInFlight) return;
+      if (worker.rpc !== rpc || worker.state === "running" || worker.state === "queued" || worker.steerInFlight) return;
       this.release(worker);
       this.hooks.changed();
     }, this.limits.idleMs);
     // A wide run must not leave a process per subagent behind for the whole idle period.
     const idle = [...this.workers.values()]
-      .filter((other) => other.rpc?.alive && other.state !== "running" && other.state !== "queued" && !other.steersInFlight && !other.wrapUpCleanup)
+      .filter((other) => other.rpc?.alive && other.state !== "running" && other.state !== "queued" && !other.steerInFlight)
       .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     for (const other of idle.slice(0, Math.max(0, idle.length - this.limits.maxIdle))) this.release(other);
   }
@@ -504,14 +573,16 @@ export class SubagentManager {
     worker.runStarted = Date.now();
     worker.turns = 0;
     worker.run = { tokens: 0, cost: 0 };
+    worker.runUsage = emptyUsage();
     worker.lastAssistant = undefined;
     worker.lastText = "";
-    worker.tool = undefined;
+    worker.activeTools.clear();
+    worker.compacting = false;
     worker.report = undefined;
     worker.edited.clear();
     worker.pendingEdits.clear();
     worker.wrappedUp = false;
-    worker.wrapUpRequest = undefined;
+    worker.unstarted = undefined;
     worker.timer = timer(() => this.end(worker, { state: "failed", error: `Timed out after ${Math.round(this.limits.runTimeoutMs / 1000)}s.` }), this.limits.runTimeoutMs);
     const wrapAt = this.limits.runTimeoutMs - this.limits.wrapUpMs;
     if (this.limits.wrapUpMs > 0 && wrapAt > 0) worker.wrapTimer = timer(() => this.wrapUp(worker), wrapAt);
@@ -524,52 +595,23 @@ export class SubagentManager {
     if (worker.state !== "running" || !worker.runActive || worker.wrappedUp || worker.endReason || !rpc?.alive) return;
     // An ordinary steer can start another run across settlement. Let it reconcile
     // first; after wrap-up is issued, send() queues messages locally instead.
-    if (worker.steersInFlight) {
+    if (worker.steerInFlight) {
       const run = worker.runs;
       worker.wrapTimer = timer(() => { if (worker.runs === run) this.wrapUp(worker, limit); }, 100);
       return;
     }
     worker.wrappedUp = true;
-    worker.wrapUpRequest = rpc.request({ type: "steer", message: `Your ${limit} limit is almost reached. Stop starting new work and reply now with your final report: what is done, what remains, and any risks.` }, 5000);
-    // Keep rejection observable to cleanup even if the run has not settled yet.
-    void worker.wrapUpRequest.catch(() => {});
-  }
-
-  /** Clear only after Pi processed the steer; command handlers are concurrent. */
-  private async clearWrapUp(worker: Worker, rpc: RpcProcess, request: Promise<unknown>): Promise<void> {
-    try {
-      await request;
-      if (worker.rpc === rpc) await rpc.request({ type: "clear_queue" }, 2000);
-    } catch {
-      // A failed or unanswered request leaves the child's queues uncertain. Close
-      // this process before a continuation can revive the session in a fresh one.
-      if (worker.rpc === rpc) this.release(worker);
-      await rpc.close();
-    }
+    void rpc.request({ type: "steer", message: `Your ${limit} limit is almost reached. Stop starting new work and reply now with your final report: what is done, what remains, and any risks.` }, 5000).catch(() => {});
   }
 
   private async startRun(worker: Worker): Promise<void> {
     this.beginRun(worker);
     worker.runActive = false;
     const run = worker.runs;
-    const cleanup = worker.wrapUpCleanup;
     const message = worker.pendingPrompt;
     worker.pendingPrompt = "";
+    worker.unstarted = message;
     const current = () => !this.disposed && this.workers.get(worker.task.name) === worker && worker.runs === run && worker.state === "running";
-    // Reserve the running slot while waiting, so the concurrency limit still holds.
-    if (cleanup) await cleanup;
-    if (!current()) return;
-    // Cleanup may detach the child before its exit callback can finish this run,
-    // or acknowledge while stop's close is still in progress. Never expose that
-    // closing process to another continuation when publishing cancellation.
-    if (worker.endReason) {
-      const reason = worker.endReason;
-      const rpc = worker.rpc;
-      worker.rpc = undefined;
-      if (rpc) await rpc.close();
-      if (current()) this.finish(worker, reason);
-      return;
-    }
     // A process that is shutting down takes no prompt (e.g. a settlement that was already
     // buffered when a stop closed it), and its successor must not open the session beside it.
     if (worker.rpc && !worker.rpc.alive) this.release(worker);
@@ -584,8 +626,6 @@ export class SubagentManager {
         // A synchronous failure (e.g. the session dir cannot be created) has no exit event
         // to end the run, and must not escape schedule(), which runs from event handlers.
         this.finish(worker, { state: "failed", error: `Could not start worker: ${error instanceof Error ? error.message : String(error)}` });
-        // Restored after finish(), which would otherwise retry it at once; a later send retries it.
-        worker.pendingPrompt = message;
         return;
       }
     }
@@ -593,7 +633,8 @@ export class SubagentManager {
     // Pi replies after preflight, which includes extension loading on a fresh process and
     // may compact a revived session; the run timeout already bounds the whole run.
     rpc.request<{ disposition?: string }>({ type: "prompt", message: plain(message) }, this.limits.runTimeoutMs).then((data) => {
-      if (data?.disposition === "handled") this.failRun(worker, rpc, "Prompt was handled without starting a run.");
+      // An extension took the prompt: it was delivered, and sent again it would be taken again.
+      if (data?.disposition === "handled") this.failRun(worker, rpc, "Prompt was handled without starting a run.", true);
       else if (data?.disposition === "queued") this.failRun(worker, rpc, "Worker was unexpectedly busy.");
     }, (error: unknown) => {
       // A dead process is reported by the exit handler, which has the stderr tail.
@@ -601,9 +642,10 @@ export class SubagentManager {
     });
   }
 
-  /** End a run that cannot settle normally; the process is discarded so nothing runs unseen. */
-  private failRun(worker: Worker, rpc: RpcProcess, error: string): void {
+  /** End a run that cannot settle normally; the process is discarded so nothing runs unseen. `delivered`: its prompt is not kept for the next run. */
+  private failRun(worker: Worker, rpc: RpcProcess, error: string, delivered = false): void {
     if (worker.rpc !== rpc || worker.state !== "running") return;
+    if (delivered) worker.unstarted = undefined;
     this.release(worker);
     this.finish(worker, { state: "failed", error });
   }
@@ -639,9 +681,10 @@ export class SubagentManager {
     for (const key of ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"]) delete env[key];
     const args = rpcArgs(worker.task, { id: worker.sessionId, dir: this.dir }, this.promptExtension);
     const rpc = new RpcProcess(args, { cwd: worker.task.cwd, env, invocation: this.invocation, graceMs: this.limits.closeGraceMs }, (event) => this.event(worker, rpc, event));
+    this.processes.add(rpc);
     void rpc.exited.then((exit) => {
       // Descendants can outlive the leader, e.g. after a crash; sweep the group.
-      void rpc.close();
+      void rpc.close().then(() => this.processes.delete(rpc));
       if (worker.rpc !== rpc) return;
       worker.rpc = undefined;
       if (worker.state === "running") {
@@ -668,6 +711,7 @@ export class SubagentManager {
           if (worker.cancelNextStart) worker.endReason = { state: "cancelled", error: worker.cancelNextStart };
         }
         worker.cancelNextStart = undefined;
+        worker.unstarted = undefined;
         worker.runActive = true;
         // A stop or timeout that arrived during startup: abort is effective now.
         if (worker.endReason) {
@@ -681,14 +725,15 @@ export class SubagentManager {
         if (message?.role !== "assistant") return;
         worker.lastAssistant = message;
         worker.lastText = assistantText(message) || worker.lastText;
-        const usage = message.usage as { totalTokens?: unknown; input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; cost?: { total?: unknown } } | undefined;
-        // Pi's calculateContextTokens: totalTokens, else the sum of its parts.
-        const parts = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite].reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0);
-        const context = (typeof usage?.totalTokens === "number" && usage.totalTokens) || parts;
-        if (context > 0) worker.contextTokens = context;
-        // Billed tokens without cacheRead: totalTokens re-counts the cached prefix on every turn.
-        const tokens = [usage?.input, usage?.output, usage?.cacheWrite].reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0);
-        const cost = typeof usage?.cost?.total === "number" ? usage.cost.total : 0;
+        if (typeof message.provider === "string" && typeof message.model === "string" && message.api !== "pi-virtual") {
+          worker.responseModel = { provider: message.provider, id: message.model };
+        }
+        if (typeof message.thinkingLevel === "string" && (THINKING_LEVELS as readonly string[]).includes(message.thinkingLevel)) {
+          worker.thinking = message.thinkingLevel as Thinking;
+        }
+        const usage = message.usage as Record<string, unknown> | undefined;
+        const { tokens, cost, context } = accumulateUsage(worker.runUsage, usage);
+        if (context > 0 && message.stopReason !== "aborted" && message.stopReason !== "error") worker.contextTokens = context;
         worker.run.tokens += tokens; worker.run.cost += cost;
         worker.total.tokens += tokens; worker.total.cost += cost;
         // A looping worker is asked for its report long before the deadline, then ended.
@@ -696,27 +741,43 @@ export class SubagentManager {
         if (this.limits.maxTurns > 0 && worker.state === "running") {
           if (worker.turns >= this.limits.maxTurns + this.limits.wrapUpTurns) this.end(worker, { state: "failed", error: `Stopped after ${worker.turns} turns.` });
           // With a steer in flight this waits for the next turn instead of wrapUp's timer, which belongs to the deadline.
-          else if (worker.turns >= this.limits.maxTurns && !worker.steersInFlight) this.wrapUp(worker, "turn");
+          else if (worker.turns >= this.limits.maxTurns && !worker.steerInFlight) this.wrapUp(worker, "turn");
         }
         break;
       }
+      case "compaction_start":
+        worker.compacting = true;
+        break;
       case "compaction_end": {
-        const after = (event.result as { estimatedTokensAfter?: unknown } | undefined)?.estimatedTokensAfter;
-        if (typeof after === "number" && after > 0) worker.contextTokens = after;
+        worker.compacting = false;
+        const result = event.result as { estimatedTokensAfter?: unknown; usage?: Record<string, unknown> } | undefined;
+        if (typeof result?.estimatedTokensAfter === "number" && result.estimatedTokensAfter > 0) worker.contextTokens = result.estimatedTokensAfter;
+        if (result?.usage) {
+          const { tokens, cost } = accumulateUsage(worker.runUsage, result.usage);
+          worker.run.tokens += tokens; worker.run.cost += cost;
+          worker.total.tokens += tokens; worker.total.cost += cost;
+        }
+        break;
+      }
+      case "thinking_level_changed": {
+        if (typeof event.level === "string" && (THINKING_LEVELS as readonly string[]).includes(event.level)) {
+          worker.thinking = event.level as Thinking;
+        }
         break;
       }
       case "tool_execution_start": {
-        worker.tool = typeof event.toolName === "string" ? event.toolName : "tool";
+        const id = String(event.toolCallId);
+        worker.activeTools.set(id, typeof event.toolName === "string" ? event.toolName : "tool");
         // Changes made through bash are not seen here.
         const path = (event.args as { path?: unknown } | undefined)?.path;
         if ((event.toolName === "edit" || event.toolName === "write") && typeof path === "string") {
-          worker.pendingEdits.set(String(event.toolCallId), editedPath(path, worker.task.cwd));
+          worker.pendingEdits.set(id, editedPath(path, worker.task.cwd));
         }
         break;
       }
       case "tool_execution_end": {
-        worker.tool = undefined;
         const id = String(event.toolCallId);
+        worker.activeTools.delete(id);
         const path = worker.pendingEdits.get(id);
         worker.pendingEdits.delete(id);
         if (path && event.isError !== true) worker.edited.add(path);
@@ -737,50 +798,115 @@ export class SubagentManager {
     const state = worker.endReason?.state ?? outcome.state;
     const error = worker.endReason?.error ?? outcome.error;
     worker.endReason = undefined;
+    // A prompt the child never started (refused, or the process ended first) is not in its
+    // session, so a later `send` would continue without it. It is kept like the task of a
+    // worker stopped in the queue; a stopped continuation is dropped, as it is there.
+    const unstarted = worker.unstarted !== undefined && (state !== "cancelled" || worker.runs === 1) ? worker.unstarted : "";
+    worker.unstarted = undefined;
+    const now = Date.now();
     // The session id keeps names reused by a later manager of this session distinct.
-    const path = join(this.dir, `${worker.sessionId}-${worker.runs}.md`);
+    const filePath = join(this.dir, `${worker.sessionId}-${worker.runs}.md`);
+    const reportText = assistantText(worker.lastAssistant) || worker.lastText;
+    let savedPath: string | undefined;
+    try {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(filePath, reportText, { mode: 0o600 });
+      savedPath = filePath;
+    } catch { /* report stays in memory; omit nonexistent path */ }
     const files = [...worker.edited];
     const overlaps: Record<string, string[]> = {};
-    for (const other of this.workers.values()) {
-      // Another subagent whose run overlapped this one in time and edited the same file.
-      const concurrent = other.state === "running" || (other.finishedAt ?? 0) > worker.runStarted;
-      if (other === worker || !concurrent) continue;
-      for (const file of files) if (other.edited.has(file)) (overlaps[file] ??= []).push(other.task.name);
+    const addOverlap = (file: string, name: string) => {
+      const list = overlaps[file] ??= [];
+      if (!list.includes(name)) list.push(name);
+    };
+    if (files.length) {
+      for (const other of this.workers.values()) {
+        if (other === worker || other.state !== "running") continue;
+        for (const file of files) if (other.edited.has(file)) addOverlap(file, other.task.name);
+      }
+      for (const entry of this.editHistory) {
+        if (entry.sessionId === worker.sessionId || entry.finished <= worker.runStarted || entry.started >= now) continue;
+        for (const file of files) if (entry.files.has(file)) addOverlap(file, entry.name);
+      }
     }
+    // Retain this run's edits while any sibling run started before `now` is still active;
+    // drop entries that can no longer overlap any running or future worker.
+    let minActiveStart = Infinity;
+    for (const other of this.workers.values()) {
+      if (other !== worker && other.state === "running" && other.runStarted < minActiveStart) minActiveStart = other.runStarted;
+    }
+    if (files.length && minActiveStart < now) {
+      this.editHistory.push({ name: worker.task.name, sessionId: worker.sessionId, started: worker.runStarted, finished: now, files: new Set(files) });
+    }
+    for (let index = this.editHistory.length - 1; index >= 0; index--) {
+      if (this.editHistory[index].finished <= minActiveStart) this.editHistory.splice(index, 1);
+    }
+    const [taskProvider, ...taskModelParts] = (worker.task.model ?? "").split("/");
+    const provider = worker.responseModel?.provider ?? (taskProvider && taskModelParts.length ? taskProvider : undefined);
+    const model = worker.responseModel?.id ?? (taskProvider && taskModelParts.length ? taskModelParts.join("/") : undefined);
+    const hasUsage = worker.runUsage.totalTokens > 0 || worker.runUsage.cost.total > 0;
     const report: Report = {
-      name: worker.task.name, state, text: assistantText(worker.lastAssistant) || worker.lastText, ...(error && state !== "done" ? { error } : {}),
-      path, sessionId: worker.sessionId, batch: worker.batch, seconds: Math.round((Date.now() - worker.runStarted) / 1000), tokens: worker.run.tokens, cost: worker.run.cost,
+      name: worker.task.name, state, text: reportText, ...(error && state !== "done" ? { error } : {}),
+      ...(savedPath ? { path: savedPath } : {}), sessionId: worker.sessionId, batch: worker.batch,
+      seconds: Math.round((now - worker.runStarted) / 1000), tokens: worker.run.tokens, cost: worker.run.cost,
+      ...(provider && model && hasUsage ? { provider, model, usage: worker.runUsage } : {}),
       files, ...(Object.keys(overlaps).length ? { overlaps } : {}), ...(worker.wrappedUp ? { partial: true } : {}),
     };
-    const rpc = worker.rpc;
-    if (worker.wrapUpRequest && rpc?.alive) {
-      const cleanup = this.clearWrapUp(worker, rpc, worker.wrapUpRequest);
-      worker.wrapUpCleanup = cleanup;
-      void cleanup.then(() => {
-        if (worker.wrapUpCleanup !== cleanup) return;
-        worker.wrapUpCleanup = undefined;
-        if (this.disposed || this.workers.get(worker.task.name) !== worker) return;
-        if (worker.state !== "running" && worker.state !== "queued") this.armIdle(worker);
-        this.wake();
-        this.hooks.changed();
-      });
-    }
+    // Recycle a wrapped-up process so a late wrap-up steer can never leak into a
+    // continuation; the next `send` revives cleanly from its session file.
+    if (worker.wrappedUp) this.release(worker);
     worker.report = report;
-    worker.finishedAt = Date.now();
-    worker.tool = undefined;
+    worker.finishedAt = now;
+    worker.activeTools.clear();
+    worker.compacting = false;
     // The report holds the text; drop the full message (thinking, tool calls) between runs.
     worker.lastAssistant = undefined;
     worker.state = state === "done" ? "idle" : state === "cancelled" ? "stopped" : "failed";
-    try { writeFileSync(path, report.text, { mode: 0o600 }); } catch { /* report stays in memory */ }
     this.outbox.push(report);
     // Messages sent while the run was ending start the next run. With a steer in flight that
     // may itself start one, the steer's settlement enqueues instead: a bare prompt during
-    // its preflight would be rejected as busy.
-    if (worker.pendingPrompt && !worker.steersInFlight) this.enqueue(worker);
-    else if (!worker.pendingPrompt) this.armIdle(worker);
+    // its preflight would be rejected as busy. An unstarted prompt alone waits for a `send`:
+    // retried from here, a failure that persists would loop.
+    const next = worker.pendingPrompt !== "";
+    if (unstarted) worker.pendingPrompt = [unstarted, worker.pendingPrompt].filter(Boolean).join("\n\n");
+    if (next && !worker.steerInFlight) this.enqueue(worker);
+    else if (!next) this.armIdle(worker);
     this.wake();
     this.schedule();
     this.hooks.changed();
     this.hooks.report(report);
   }
+}
+
+/** Best-effort pruning of old sibling session directories under `<agentDir>/subagents`. */
+export async function pruneSubagentDirs(
+  rootDir: string,
+  currentSessionId: string,
+  options: { maxAgeMs?: number; maxSessions?: number; now?: number } = {},
+): Promise<void> {
+  const maxAgeMs = options.maxAgeMs ?? MAX_SESSION_AGE_MS;
+  const maxSessions = options.maxSessions ?? MAX_RETAINED_SESSIONS;
+  const now = options.now ?? Date.now();
+  let entries;
+  try { entries = await readdir(rootDir, { withFileTypes: true }); } catch { return; }
+  const dirs: Array<{ name: string; mtime: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === currentSessionId) continue;
+    const full = join(rootDir, entry.name);
+    try {
+      let mtime = (await stat(full)).mtimeMs;
+      const children = await readdir(full);
+      for (const child of children) {
+        try {
+          const childMtime = (await stat(join(full, child))).mtimeMs;
+          if (childMtime > mtime) mtime = childMtime;
+        } catch { /* disappearing file */ }
+      }
+      dirs.push({ name: entry.name, mtime });
+    } catch { /* ignore */ }
+  }
+  dirs.sort((a, b) => b.mtime - a.mtime || b.name.localeCompare(a.name));
+  const keep = Math.max(0, maxSessions - 1);
+  const remove = dirs.filter((dir, index) => index >= keep || now - dir.mtime > maxAgeMs);
+  await Promise.all(remove.map((dir) => rm(join(rootDir, dir.name), { recursive: true, force: true }).catch(() => {})));
 }

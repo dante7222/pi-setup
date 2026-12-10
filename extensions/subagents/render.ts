@@ -44,7 +44,8 @@ export function renderCallLine(args: Record<string, unknown>, theme: Theme): str
     const message = typeof args.message === "string" ? oneLine(args.message, SEND_PREVIEW_CHARS) : "";
     target = `${name}${message ? theme.fg("dim", ` ${message}`) : ""}`;
   } else if (action === "wait" || action === "stop") {
-    const names = strings(args.names);
+    // As in execute: a single `name` stands in for absent `names`.
+    const names = args.names === undefined && typeof args.name === "string" && args.name ? [args.name] : strings(args.names);
     target = names.length ? names.join(", ") : "all";
     if (action === "wait" && args.all === true && names.length) target += theme.fg("dim", " (all)");
   }

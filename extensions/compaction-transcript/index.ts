@@ -208,6 +208,10 @@ async function exportAndNotify(ctx: ExtensionContext): Promise<void> {
 }
 
 export default function compactionTranscript(pi: ExtensionAPI): void {
+  // Subagent workers have their own ephemeral sessions under ~/.pi/agent/subagents/
+  // and must not export Obsidian transcripts on compaction.
+  if (process.env.PI_SUBAGENT === "1") return;
+
   pi.on("session_compact", async (_event, ctx) => {
     await exportAndNotify(ctx);
   });

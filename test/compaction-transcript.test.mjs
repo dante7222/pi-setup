@@ -11,6 +11,9 @@ import {
   serializeActiveBranch,
 } from "../extensions/compaction-transcript/render.ts";
 
+// Tests may run inside a subagent, which sets PI_SUBAGENT=1 for its own process.
+delete process.env.PI_SUBAGENT;
+
 const header = {
   type: "session",
   version: 3,
@@ -331,4 +334,18 @@ test("reports that in-memory sessions intentionally cannot be exported", async (
     message: "Transcript export failed: Cannot persist a transcript for an in-memory --no-session conversation",
     type: "error",
   }]);
+});
+
+test("does nothing inside a subagent worker process", () => {
+  const registered = [];
+  process.env.PI_SUBAGENT = "1";
+  try {
+    compactionTranscript({
+      on(name) { registered.push(name); },
+      registerCommand(name) { registered.push(name); },
+    });
+  } finally {
+    delete process.env.PI_SUBAGENT;
+  }
+  assert.deepEqual(registered, []);
 });

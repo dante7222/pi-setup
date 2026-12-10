@@ -1,4 +1,4 @@
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import type { Report } from "./manager.ts";
 import type { ReportView } from "./render.ts";
 
@@ -7,14 +7,16 @@ import type { ReportView } from "./render.ts";
 
 /** Body limit for one report. */
 export const REPORT_CHARS = 3000;
-/** Every report keeps at least this much body, even in a wide batch. */
-export const MIN_REPORT_CHARS = 800;
+/** Floor for a single report in wide batches while keeping total body within `BATCH_CHARS`. */
+export const MIN_REPORT_CHARS = 400;
 /** Body budget shared by reports delivered together, so a wide run cannot flood the parent. */
 export const BATCH_CHARS = 12_000;
 const ERROR_CHARS = 500;
 /** Part of a truncated error kept from its start; the rest comes from its end, where a stderr tail names the cause. */
 const ERROR_HEAD_CHARS = 150;
 const MAX_FILES = 12;
+/** Other subagents named per overlapping file. */
+const MAX_OVERLAP_NAMES = 4;
 /** Share of a truncated body kept from the start; the rest comes from the end, where verdicts and risks usually are. */
 const HEAD_SHARE = 0.6;
 
@@ -39,7 +41,7 @@ export function reportLimits(lengths: readonly number[]): number[] {
  * Keep whole lines from the start and the end, and name the omitted line range so the
  * parent can read just that part of the full report instead of all of it.
  */
-export function truncateBody(text: string, limit: number, path: string): string {
+export function truncateBody(text: string, limit: number, path?: string): string {
   if (text.length <= limit) return text;
   const lines = text.split("\n");
   const size = (line: string) => line.length + 1;
@@ -56,23 +58,31 @@ export function truncateBody(text: string, limit: number, path: string): string 
   // 1-based range of lines not fully shown.
   const from = cut ? 1 : head + 1;
   const range = from === tail ? `line ${from}` : `lines ${from}-${tail}`;
-  const marker = `[truncated ${range} of ${lines.length}; full report: ${path} (read offset=${from} limit=${tail - from + 1})]`;
-  return [...(cut ? [cut] : lines.slice(0, head)), marker, ...lines.slice(tail)].join("\n");
+  const location = path ? `full report: ${path} (read offset=${from} limit=${tail - from + 1})` : "full report unavailable on disk";
+  const marker = `[truncated ${range} of ${lines.length}; ${location}]`;
+  const shortened = [...(cut ? [cut] : lines.slice(0, head)), marker, ...lines.slice(tail)].join("\n");
+  // The marker has a length of its own: a body only slightly over its limit is shorter whole.
+  return shortened.length < text.length ? shortened : text;
+}
+
+/** The first `max` items, then a count of the rest. */
+function capped(items: readonly string[], max: number): string {
+  return items.slice(0, max).join(", ") + (items.length > max ? `, +${items.length - max} more` : "");
 }
 
 /** Relative to the parent's cwd when inside it, otherwise absolute. */
 function displayPath(path: string, cwd: string | undefined): string {
   const rel = cwd ? relative(cwd, path) : "";
-  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : path;
+  return rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : path;
 }
 
 /** The parts of a report as the model sees them; the TUI renders the same parts from `details`. */
 export function reportView(report: Report, limit = REPORT_CHARS, cwd?: string): ReportView {
-  const header = `[subagent ${report.name} ${report.state}${report.partial ? " partial" : ""} ${report.seconds}s ${Math.round(report.tokens / 1000)}k tok]`;
+  const header = `[subagent ${report.name}${report.replaced ? " (replaced)" : ""} ${report.state}${report.partial ? " partial" : ""} ${report.seconds}s ${Math.round(report.tokens / 1000)}k tok]`;
   const error = report.error && report.error.length > ERROR_CHARS ? `${report.error.slice(0, ERROR_HEAD_CHARS)} ... ${report.error.slice(ERROR_HEAD_CHARS + 5 - ERROR_CHARS)}` : report.error;
-  const files = report.files ?? [];
-  const edited = files.slice(0, MAX_FILES).map((file) => displayPath(file, cwd)).join(", ") + (files.length > MAX_FILES ? `, +${files.length - MAX_FILES} more` : "");
-  const overlap = Object.entries(report.overlaps ?? {}).map(([file, names]) => `${displayPath(file, cwd)} (${names.join(", ")})`).join(", ");
+  const edited = capped((report.files ?? []).map((file) => displayPath(file, cwd)), MAX_FILES);
+  // Capped like the edited files: many subagents on the same files would otherwise repeat every pair in every report.
+  const overlap = capped(Object.entries(report.overlaps ?? {}).map(([file, names]) => `${displayPath(file, cwd)} (${capped(names, MAX_OVERLAP_NAMES)})`), MAX_FILES);
   return { header, state: report.state, ...(error ? { error } : {}), ...(edited ? { edited } : {}), ...(overlap ? { overlap } : {}), body: truncateBody(report.text, limit, report.path) };
 }
 

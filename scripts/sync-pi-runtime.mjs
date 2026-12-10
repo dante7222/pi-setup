@@ -76,15 +76,36 @@ function packageRootFromEntry(entryPath, expectedName) {
   throw new Error(`Could not locate package ${expectedName} from ${entryPath}.`);
 }
 
+/**
+ * Pi's managed install puts a shell launcher on PATH instead of a file of the package;
+ * the package is in the release that `install/current-version` names beside the launcher.
+ */
+function packageEntry(piExecutable) {
+  const installRoot = join(dirname(dirname(piExecutable)), "install");
+  const versionFile = join(installRoot, "current-version");
+  if (!existsSync(versionFile)) return piExecutable;
+  const version = readFileSync(versionFile, "utf8").split("\n", 1)[0];
+  return realpathSync(join(installRoot, "releases", version, "node_modules", ".bin", "pi"));
+}
+
+/** A dependency as Node resolves it: nested in the package, or hoisted into an ancestor's node_modules. */
+function dependencyRoot(fromDirectory, packageName) {
+  for (let directory = fromDirectory; ; directory = dirname(directory)) {
+    const candidate = join(directory, "node_modules", ...packageName.split("/"));
+    if (existsSync(join(candidate, "package.json"))) return candidate;
+    if (dirname(directory) === directory) throw new Error(`Could not locate package ${packageName} from ${fromDirectory}.`);
+  }
+}
+
 function activeRuntime() {
   const piExecutable = executableOnPath("pi");
   if (!piExecutable) return undefined;
-  const piRoot = packageRootFromEntry(piExecutable, "@earendil-works/pi-coding-agent");
+  const piRoot = packageRootFromEntry(packageEntry(piExecutable), "@earendil-works/pi-coding-agent");
   const versions = new Map();
   for (const packageName of bundledPackageNames) {
     const packageRoot = packageName === "@earendil-works/pi-coding-agent"
       ? piRoot
-      : join(piRoot, "node_modules", ...packageName.split("/"));
+      : dependencyRoot(piRoot, packageName);
     const manifest = readJson(join(packageRoot, "package.json"));
     if (manifest.name !== packageName) {
       throw new Error(`Expected ${packageName} at ${packageRoot}, found ${manifest.name ?? "an unnamed package"}.`);

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { classify, SubagentManager } from "../extensions/subagents/manager.ts";
+import { classify, MAX_EXPAND_CHARS, pruneSubagentDirs, SubagentManager } from "../extensions/subagents/manager.ts";
 import { rpcArgs, systemPrompt, validateTasks } from "../extensions/subagents/tasks.ts";
 
 const fake = fileURLToPath(new URL("./fixtures/fake-pi-rpc.mjs", import.meta.url));
@@ -59,33 +60,77 @@ test("validateTasks inherits parent model/thinking and drops thinking for explic
   assert.throws(() => validateTasks([{ name: "a", task: "x" }, { name: "a", task: "y" }], defaults, new Set()), /already in use/);
   assert.throws(() => validateTasks([{ name: "Bad", task: "x" }], defaults, new Set()), /Invalid name/);
   assert.throws(() => validateTasks([{ name: "a", task: "x", role: "boss" }], defaults, new Set()), /Unknown role/);
-  assert.throws(() => validateTasks([{ name: "a", task: "x" }], defaults, new Set(["a"])), /already in use/);
+  assert.throws(() => validateTasks([{ name: "a", task: "x" }], defaults, new Set(["a"])), /already in use by a queued or running subagent: send to it or pick another name/);
 });
 
-test("rpcArgs gives read-only roles a small read-only loadout and keeps workers from orchestrating", () => {
-  const [reviewer, worker] = validateTasks([{ name: "r", task: "x", role: "reviewer" }, { name: "w", task: "x" }], defaults, new Set());
-  const args = rpcArgs(reviewer, { id: "s1", dir: "/d" }, "/p.ts");
-  assert.deepEqual(args.slice(args.indexOf("--tools"), args.indexOf("--tools") + 2), ["--tools", "read,grep,find,ls,bash"]);
-  assert.ok(args.includes("--no-skills") && args.includes("--no-mcp"));
-  // Extensions still load (e.g. bash timeouts); the prompt extension is always explicit.
-  assert.ok(!args.includes("--no-extensions") && args.at(-1) === "/p.ts");
-  const workerArgs = rpcArgs(worker, { id: "s1", dir: "/d" }, "/p.ts");
-  assert.deepEqual(workerArgs.slice(workerArgs.indexOf("--exclude-tools"), workerArgs.indexOf("--exclude-tools") + 2), ["--exclude-tools", "subagents"]);
-  assert.ok(!workerArgs.includes("--tools") && !workerArgs.includes("--no-skills"));
-  assert.ok(args.includes("--session-id") && args.includes("--thinking"));
+test("rpcArgs strips themes/templates for all roles, keeps MCP on explorer, and keeps skills+MCP on worker/tester", () => {
+  const [reviewer, explorer, worker, tester] = validateTasks([
+    { name: "r", task: "x", role: "reviewer" },
+    { name: "e", task: "x", role: "explorer" },
+    { name: "w", task: "x", role: "worker" },
+    { name: "t", task: "x", role: "tester" },
+  ], defaults, new Set());
+  const reviewerArgs = rpcArgs(reviewer, { id: "s1", dir: "/d" }, "/p.ts");
+  assert.deepEqual(reviewerArgs.slice(reviewerArgs.indexOf("--tools"), reviewerArgs.indexOf("--tools") + 2), ["--tools", "read,bash"]);
+  for (const flag of ["--no-themes", "--no-prompt-templates", "--no-skills", "--no-mcp"]) {
+    assert.ok(reviewerArgs.includes(flag), `reviewer missing ${flag}`);
+  }
+  assert.ok(!reviewerArgs.includes("--no-extensions") && reviewerArgs.at(-1) === "/p.ts");
+
+  const explorerArgs = rpcArgs(explorer, { id: "s1", dir: "/d" }, "/p.ts");
+  assert.deepEqual(explorerArgs.slice(explorerArgs.indexOf("--exclude-tools"), explorerArgs.indexOf("--exclude-tools") + 2), ["--exclude-tools", "edit,write,subagents"]);
+  for (const flag of ["--no-themes", "--no-prompt-templates", "--no-skills"]) {
+    assert.ok(explorerArgs.includes(flag), `explorer missing ${flag}`);
+  }
+  assert.ok(!explorerArgs.includes("--no-mcp") && !explorerArgs.includes("--tools"), "explorer keeps MCP and does not hide MCP tools behind --tools");
+
+  for (const [label, task] of [["worker", worker], ["tester", tester]]) {
+    const args = rpcArgs(task, { id: "s1", dir: "/d" }, "/p.ts");
+    assert.deepEqual(args.slice(args.indexOf("--exclude-tools"), args.indexOf("--exclude-tools") + 2), ["--exclude-tools", "subagents"]);
+    assert.ok(args.includes("--no-themes") && args.includes("--no-prompt-templates"), `${label} skips themes/templates`);
+    assert.ok(!args.includes("--tools") && !args.includes("--no-skills") && !args.includes("--no-mcp"), `${label} keeps skills and MCP`);
+  }
+  assert.ok(reviewerArgs.includes("--session-id") && reviewerArgs.includes("--thinking"));
 });
 
-test("validateTasks expands ~, rejects a missing cwd, and passes the parent's trust only to workers in its project", () => {
+test("validateTasks expands ~, rejects a missing cwd, and inherits project trust for subdirectories but not escaping symlinks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "subagents-trust-"));
+  const sub = join(root, "packages", "api");
+  const dotdotSub = join(root, "..dotdot");
+  const outside = await mkdtemp(join(tmpdir(), "subagents-outside-"));
+  const escapeLink = join(root, "escape");
+  await mkdir(sub, { recursive: true });
+  await mkdir(dotdotSub, { recursive: true });
+  await symlink(outside, escapeLink);
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  });
+
   const [home] = validateTasks([{ name: "h", task: "x", cwd: "~" }], defaults, new Set());
   assert.equal(home.cwd, homedir());
   assert.throws(() => validateTasks([{ name: "m", task: "x", cwd: "no-such-dir" }], defaults, new Set()), /cwd for "m" is not a directory: \/tmp\/no-such-dir/);
-  const [same, other] = validateTasks([{ name: "a", task: "x" }, { name: "b", task: "x", cwd: "~" }], { ...defaults, trusted: true }, new Set());
+
+  const rootDefaults = { ...defaults, cwd: root, trusted: true };
+  const [same, nested, dotdot, other, escaped] = validateTasks([
+    { name: "a", task: "x" },
+    { name: "n", task: "x", cwd: "packages/api" },
+    { name: "d", task: "x", cwd: "..dotdot" },
+    { name: "b", task: "x", cwd: outside },
+    { name: "e", task: "x", cwd: "escape" },
+  ], rootDefaults, new Set());
   assert.equal(same.trusted, true);
+  assert.equal(nested.trusted, true, "subdirectory inside trusted project inherits trust");
+  assert.equal(dotdot.trusted, true, "directory starting with '..' inside trusted project still inherits trust");
   assert.equal(other.trusted, undefined, "another directory is Pi's own decision");
+  assert.equal(escaped.trusted, undefined, "symlink escaping trusted root must not inherit trust");
+
   const args = (task) => rpcArgs(task, { id: "s1", dir: "/d" }, "/p.ts");
   assert.ok(args(same).includes("--approve") && !args(same).includes("--no-approve"));
+  assert.ok(args(nested).includes("--approve"));
   assert.ok(args({ ...same, trusted: false }).includes("--no-approve"));
   assert.ok(!args(other).some((arg) => arg.includes("approve")));
+  assert.ok(!args(escaped).some((arg) => arg.includes("approve")));
   assert.ok(!args(home).some((arg) => arg.includes("approve")), "no decision without a parent context");
 });
 
@@ -183,14 +228,69 @@ test("a message consumed by a worker extension is an error, not a steer", async 
   assert.equal(report.state, "done");
 });
 
-test("a run that reaches its turn limit is steered to report, and ended when it keeps going", async (t) => {
+test("overlap detection still flags concurrent edits after the sibling starts a follow-up run", async (t) => {
+  const { manager } = await setup(t);
+  manager.spawn(tasks("a edit:src/shared.ts slow:1000 work", "b edit:src/shared.ts slow:150 quick"));
+  const { reports: [bReport] } = await manager.wait(["b"], 10);
+  assert.deepEqual(bReport.overlaps, { "/tmp/src/shared.ts": ["a"] });
+  // Follow-up clears b.edited and b.finishedAt while a is still running.
+  await manager.send("b", "quick follow-up");
+  const { reports: [b2] } = await manager.wait(["b"], 10, undefined, true);
+  assert.equal(b2.state, "done");
+  assert.deepEqual(b2.files, []);
+  const { reports: [aReport] } = await manager.wait(["a"], 10, undefined, true);
+  assert.deepEqual(aReport.overlaps, { "/tmp/src/shared.ts": ["b"] }, "a still sees b's earlier overlapping edit");
+});
+
+test("parallel tool tracking keeps remaining active tools and compaction status + usage", async (t) => {
+  const { manager } = await setup(t);
+  const seenTools = [];
+  manager.setHooks({
+    changed() {
+      const tool = manager.workers.get("w")?.tool;
+      if (tool && seenTools.at(-1) !== tool) seenTools.push(tool);
+    },
+    report() {},
+  });
+  manager.spawn(tasks("w paralleltools compact slow:400 work"));
+  const { reports: [report] } = await manager.wait(["w"], 10);
+  assert.equal(report.state, "done");
+  assert.ok(seenTools.some((tool) => tool.includes("(+1)")), `saw parallel tools: ${seenTools.join(", ")}`);
+  assert.ok(seenTools.includes("compacting"), `saw compacting: ${seenTools.join(", ")}`);
+  // After read ends early, bash remains visible rather than clearing worker.tool.
+  assert.ok(seenTools.includes("bash"));
+  // Compaction usage (100 + 20 = 120 billed tokens, $0.02) is included alongside turn usage (18 + 18, $0.02).
+  assert.equal(report.tokens, 120 + 18 + 18);
+  assert.equal(report.provider, "fake");
+  assert.equal(report.model, "fake-model");
+  assert.ok(report.usage && report.usage.cost.total >= 0.039);
+});
+
+test("{report:name} includes error state for failed reports and caps huge bodies", async (t) => {
+  const { manager } = await setup(t);
+  manager.spawn(tasks("f fail now"));
+  await manager.wait(["f"], 10);
+  manager.spawn(tasks("after inspect {report:f}"));
+  const { reports: [after] } = await manager.wait(["after"], 10);
+  assert.match(after.text, /<report from="f" state="failed">\nerror: boom\n<\/report>/);
+
+  // Huge report body is capped with truncateBody instead of flooding downstream workers.
+  manager.spawn(tasks("big ok"));
+  await manager.wait(["big"], 10);
+  manager.get("big").report.text = `${"line\n".repeat(10_000)}`;
+  const expanded = manager.expand("use {report:big}");
+  assert.ok(expanded.length < MAX_EXPAND_CHARS + 300, `expanded length ${expanded.length}`);
+  assert.match(expanded, /\[truncated lines/);
+});
+
+test("a run that reaches its turn limit is steered to report, recycles its process, and ends when it keeps going", async (t) => {
   const { manager } = await setup(t, { maxTurns: 1, wrapUpTurns: 5 });
   manager.spawn(tasks("w slow:600 work"));
   const { reports: [asked] } = await manager.wait(["w"], 10);
   assert.equal(asked.state, "done");
   assert.equal(asked.partial, true);
   assert.match(asked.text, /history: slow:600 work \/ Your turn limit is almost reached/);
-  await manager.get("w").wrapUpCleanup;
+  assert.equal(manager.get("w").rpc, undefined, "wrapped-up process is released for clean revival");
   manager.limits.wrapUpTurns = 0;
   manager.spawn(tasks("x slow:5000 loop"));
   const { reports: [ended] } = await manager.wait(["x"], 10);
@@ -239,67 +339,28 @@ test("a closing process takes no request and is replaced, after it exited, for t
   assert.equal((await lines()).filter((line) => line.argv).length, 2);
 });
 
-test("a run near its deadline is steered to report, marked partial, and its queue cleared", async (t) => {
+test("a run near its deadline is steered to report, marked partial, and recycled before continuation", async (t) => {
   const { manager, lines } = await setup(t, { runTimeoutMs: 4000, wrapUpMs: 3000 });
   manager.spawn(tasks("w slow:2000 work"));
   const { reports: [report] } = await manager.wait(["w"], 10);
   assert.equal(report.state, "done");
   assert.equal(report.partial, true);
   assert.match(report.text, /history: slow:2000 work \/ Your time limit is almost reached/);
-  // Reporting is immediate; the reuse barrier can still be clearing the queue.
-  await manager.get("w").wrapUpCleanup;
-  const commands = (await lines()).filter((line) => line.command).map((line) => line.command.type);
-  assert.ok(commands.indexOf("clear_queue") > commands.indexOf("steer"), commands.join(","));
-  // The next run starts without a wrap-up flag.
+  assert.equal(manager.get("w").rpc, undefined, "wrapped-up process is released immediately on finish");
+  // The next run revives cleanly from its session id in a fresh process with empty queues.
   await manager.send("w", "quick");
-  const { reports: [next] } = await manager.wait(["w"], 10);
+  const { reports: [next] } = await manager.wait(["w"], 10, undefined, true);
+  assert.equal(next.state, "done");
   assert.equal(next.partial, undefined);
+  assert.doesNotMatch(next.text, /Your time limit is almost reached/);
+  const spawned = (await lines()).filter((line) => line.argv);
+  assert.equal(spawned.length, 2);
 });
 
-test("a continuation waits for delayed wrap-up steering and the queue-clear acknowledgement", async (t) => {
-  const { manager, lines } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 2500 });
-  manager.spawn(tasks("w slowsteer:800 slowclear slow:700 first"));
-  const { reports: [first] } = await manager.wait(["w"], 10);
-  assert.equal(first.state, "done");
-  assert.equal(first.partial, true);
-  await manager.send("w", "second");
-  const { reports: [second] } = await manager.wait(["w"], 10, undefined, true);
-  assert.equal(second.state, "done");
-  assert.doesNotMatch(second.text, /Your time limit is almost reached/);
-  const events = await lines();
-  const steered = events.findIndex((event) => event.replied === "steer");
-  const clearing = events.findIndex((event) => event.command?.type === "clear_queue");
-  const cleared = events.findIndex((event) => event.replied === "clear_queue");
-  const continued = events.findIndex((event) => event.command?.type === "prompt" && event.command.message === "second");
-  assert.ok(steered >= 0 && clearing > steered, "clear_queue must follow the steering acknowledgement");
-  assert.ok(cleared >= 0 && continued > cleared, "the continuation must follow the clear_queue acknowledgement");
-});
-
-test("messages sent after wrap-up queue locally until cleanup finishes", async (t) => {
-  const { manager, lines } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 0 });
-  manager.spawn(tasks("w slowsteer:800 slowclear slow:300 first"));
-  const worker = manager.get("w");
-  await worker.rpc.request({ type: "get_state" });
-  manager.wrapUp(worker);
-  assert.equal(await manager.send("w", "second"), "queued");
-  const all = await collect(manager, 2);
-  assert.deepEqual(all.map((report) => report.state), ["done", "done"]);
-  assert.equal(all[0].partial, true);
-  assert.equal(all[1].partial, undefined);
-  assert.doesNotMatch(all[1].text, /Your time limit is almost reached/);
-  const events = await lines();
-  const cleared = events.findIndex((event) => event.replied === "clear_queue");
-  const continued = events.findIndex((event) => event.command?.message === "second");
-  assert.ok(cleared >= 0 && continued > cleared);
-  assert.equal(events[continued].command.type, "prompt");
-});
-
-test("failed wrap-up steering or clearing discards the uncertain child before continuation", async (t) => {
-  for (const [name, trigger, timeoutCommand] of [
-    ["steer rejection", "rejectsteer", undefined],
-    ["steer timeout", "slowsteer:500", "steer"],
-    ["clear rejection", "rejectclear", undefined],
-    ["clear timeout", "slowclear", "clear_queue"],
+test("delayed or rejected wrap-up steering cannot leak into a continuation because the process is recycled", async (t) => {
+  for (const [name, trigger] of [
+    ["slow steer", "slowsteer:500"],
+    ["rejected steer", "rejectsteer"],
   ]) {
     await t.test(name, async (t) => {
       const { manager, lines } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 0 });
@@ -307,113 +368,44 @@ test("failed wrap-up steering or clearing discards the uncertain child before co
       const worker = manager.get("w");
       const rpc = worker.rpc;
       await rpc.request({ type: "get_state" });
-      const request = rpc.request.bind(rpc);
-      rpc.request = (command, timeout) => request(command, command.type === timeoutCommand ? 50 : timeout);
       manager.wrapUp(worker);
-      const { reports: [first] } = await manager.wait(["w"], 10);
-      assert.equal(first.state, "done", "cleanup must preserve the completed report");
-      await manager.send("w", "second");
-      const { reports: [second] } = await manager.wait(["w"], 10, undefined, true);
-      assert.equal(second.state, "done");
-      assert.doesNotMatch(second.text, /Your time limit is almost reached/);
+      assert.equal(await manager.send("w", "second"), "queued");
+      const all = await collect(manager, 2);
+      assert.deepEqual(all.map((report) => report.state), ["done", "done"]);
+      assert.equal(all[0].partial, true);
+      assert.equal(all[1].partial, undefined);
+      assert.doesNotMatch(all[1].text, /Your time limit is almost reached/);
       assert.notEqual(worker.rpc, rpc);
-      assert.equal(rpc.alive, false, "the old process must close before session revival");
+      assert.equal(rpc.alive, false);
       assert.equal((await lines()).filter((event) => event.argv).length, 2);
     });
   }
 });
 
-test("stopping a continuation blocked on wrap-up cleanup never submits its prompt", async (t) => {
-  const { manager, lines } = await setup(t, { maxRunning: 1, runTimeoutMs: 3000, wrapUpMs: 0 });
-  manager.spawn(tasks("w slowsteer:800 slow:200 first"));
+test("stopping a continuation waiting on a closing wrapped-up process never submits its prompt", async (t) => {
+  const { manager, lines } = await setup(t, { maxRunning: 1, runTimeoutMs: 5000, wrapUpMs: 0 });
+  manager.spawn(tasks("w ignoreterm slow:200 first"));
   const worker = manager.get("w");
-  await worker.rpc.request({ type: "get_state" });
+  const rpc = worker.rpc;
+  await rpc.request({ type: "get_state" });
   manager.wrapUp(worker);
   await manager.wait(["w"], 10);
+  assert.equal(worker.rpc, undefined);
   await manager.send("w", "must not run");
   manager.spawn(tasks("other quick"));
-  assert.equal(worker.state, "running", "cleanup retains the running-slot reservation");
-  assert.equal(manager.get("other").state, "queued", "cleanup cannot exceed maxRunning");
+  assert.equal(worker.state, "running", "closing wait retains the running-slot reservation");
+  assert.equal(manager.get("other").state, "queued");
   manager.stop(["w"]);
   const all = await collect(manager, 2);
   assert.deepEqual(all.map((report) => report.state), ["cancelled", "done"]);
   assert.equal(worker.runs, 2);
-  assert.equal((await lines()).some((event) => event.command?.message === "must not run"), false);
-});
-
-test("stopping during successful cleanup cannot expose a closing child to a follow-up", async (t) => {
-  const { manager, lines } = await setup(t, { runTimeoutMs: 5000, wrapUpMs: 0 });
-  manager.spawn(tasks("w ignoreterm slow:200 slowclear first"));
-  const worker = manager.get("w");
-  const rpc = worker.rpc;
-  await rpc.request({ type: "get_state" });
-  manager.wrapUp(worker);
-  await manager.wait(["w"], 10);
-  await manager.send("w", "must not run");
-  manager.stop(["w"]);
-  const { reports: [cancelled] } = await manager.wait(["w"], 10);
-  assert.equal(cancelled.state, "cancelled");
+  const events = await lines();
+  assert.equal(events.some((event) => event.command?.message === "must not run"), false);
+  // Follow-up still revives cleanly after the old process finishes closing.
   await manager.send("w", "resume");
   const { reports: [resumed] } = await manager.wait(["w"], 10, undefined, true);
   assert.equal(resumed.state, "done");
-  assert.notEqual(worker.rpc, rpc);
   assert.equal(rpc.alive, false);
-  const events = await lines();
-  assert.ok(events.some((event) => event.replied === "clear_queue"), "cleanup acknowledges before the old child exits");
-  assert.ok(events.some((event) => event.ignored === "SIGTERM"));
-  assert.equal(events.some((event) => event.command?.message === "must not run"), false);
-});
-
-test("replacing a worker during wrap-up cleanup leaves its successor untouched", async (t) => {
-  const { manager, lines } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 0 });
-  manager.spawn(tasks("w slowsteer:800 slow:200 first"));
-  const old = manager.get("w");
-  await old.rpc.request({ type: "get_state" });
-  manager.wrapUp(old);
-  await manager.wait(["w"], 10);
-  const cleanup = old.wrapUpCleanup;
-  assert.ok(cleanup);
-  const [replacement] = manager.spawn(tasks("w replacement"));
-  const { reports: [report] } = await manager.wait(["w"], 10);
-  await cleanup;
-  assert.equal(report.state, "done");
-  assert.equal(manager.get("w"), replacement);
-  assert.equal(replacement.rpc.alive, true);
-  assert.equal(replacement.runs, 1);
-  assert.equal((await lines()).filter((event) => event.argv).length, 2);
-  assert.deepEqual(manager.take(), [], "old cleanup must not produce another report");
-});
-
-test("disposing during wrap-up cleanup cannot revive a waiting continuation", async (t) => {
-  const { manager, lines } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 0 });
-  manager.spawn(tasks("w slowsteer:800 slow:200 first"));
-  const worker = manager.get("w");
-  await worker.rpc.request({ type: "get_state" });
-  manager.wrapUp(worker);
-  await manager.wait(["w"], 10);
-  const cleanup = worker.wrapUpCleanup;
-  await manager.send("w", "must not run");
-  await manager.dispose();
-  await cleanup;
-  assert.equal(worker.rpc, undefined);
-  assert.equal(worker.state, "stopped");
-  assert.equal((await lines()).some((event) => event.command?.message === "must not run"), false);
-  assert.deepEqual(await manager.wait([], 0), { reports: [], pending: [] });
-});
-
-test("idle shutdown is rearmed after wrap-up cleanup", async (t) => {
-  const { manager } = await setup(t, { runTimeoutMs: 3000, wrapUpMs: 0, idleMs: 20 });
-  manager.spawn(tasks("w slowsteer:400 slow:200 first"));
-  const worker = manager.get("w");
-  const rpc = worker.rpc;
-  await rpc.request({ type: "get_state" });
-  manager.wrapUp(worker);
-  await manager.wait(["w"], 10);
-  assert.ok(worker.wrapUpCleanup, "idle shutdown waits for cleanup");
-  await worker.wrapUpCleanup;
-  await rpc.exited;
-  assert.equal(worker.rpc, undefined);
-  assert.equal(worker.state, "idle");
 });
 
 test("wrap-up defers to an older ordinary steer and cannot contaminate the run it starts", async (t) => {
@@ -421,7 +413,6 @@ test("wrap-up defers to an older ordinary steer and cannot contaminate the run i
   manager.spawn(tasks("w first"));
   await manager.wait(["w"], 10);
   const worker = manager.get("w");
-  // Simulate a missed settlement, as in the ordinary steer-racing-settlement test.
   worker.state = "running";
   worker.runActive = true;
   const sending = manager.send("w", "preflight:500 slow:300 second");
@@ -435,6 +426,28 @@ test("wrap-up defers to an older ordinary steer and cannot contaminate the run i
   assert.equal(second.partial, undefined);
   assert.doesNotMatch(second.text, /Your time limit is almost reached/);
   assert.equal((await lines()).some((event) => event.command?.type === "steer"), false);
+});
+
+test("parallel sends to a running or settling worker serialize instead of colliding", async (t) => {
+  const { manager, lines } = await setup(t);
+  manager.spawn(tasks("w first"));
+  await manager.wait(["w"], 10);
+  const worker = manager.get("w");
+  // Simulate missed settlement while two sends arrive in the same tick.
+  worker.state = "running";
+  worker.runActive = true;
+  const first = manager.send("w", "preflight:300 second");
+  const second = manager.send("w", "third");
+  assert.equal(await second, "queued", "second concurrent send queues locally instead of racing RPC");
+  worker.state = "idle";
+  worker.runActive = false;
+  assert.equal(await first, "started");
+  const all = await collect(manager, 2);
+  assert.deepEqual(all.map((report) => report.state), ["done", "done"]);
+  assert.match(all[0].text, /reply to: preflight:300 second/);
+  assert.match(all[1].text, /reply to: third/);
+  const steers = (await lines()).filter((event) => event.command?.type === "prompt" && event.command.streamingBehavior === "steer");
+  assert.equal(steers.length, 1, "at most one steer RPC sent");
 });
 
 test("a launch that fails synchronously fails the run at once and keeps the queue moving", async (t) => {
@@ -455,10 +468,51 @@ test("a launch that fails synchronously fails the run at once and keeps the queu
   assert.deepEqual(manager.outbox.map((report) => [report.name, report.state]), [["a", "failed"], ["b", "failed"]]);
   assert.equal(reports.length, 2);
   assert.match(manager.outbox[0].error, /^Could not start worker: ENOTDIR/);
+  assert.equal(manager.outbox[0].path, undefined, "nonexistent report file path is omitted when write fails");
   assert.deepEqual([...manager.busyNames()], []);
   assert.equal(manager.running, 0);
   // The undelivered task stays for a retry by send.
   assert.equal(manager.get("a").pendingPrompt, "first");
+});
+
+test("a task whose prompt was refused before the run started is kept for a retry by send", async (t) => {
+  const { manager, lines } = await setup(t);
+  manager.spawn(tasks("w refuseonce original"));
+  const { reports: [refused] } = await manager.wait(["w"], 10);
+  assert.equal(refused.state, "failed");
+  assert.match(refused.error, /Authentication failed/);
+  await delay(200);
+  assert.equal(manager.get("w").state, "failed", "not retried on its own");
+  assert.equal(await manager.send("w", "try again"), "started");
+  const { reports: [retried] } = await manager.wait(["w"], 10, undefined, true);
+  assert.equal(retried.state, "done", retried.error);
+  assert.match(retried.text, /^reply to: refuseonce original\n\ntry again \|/);
+  assert.equal((await lines()).filter((line) => line.command?.type === "prompt").length, 2);
+  // A prompt that a worker extension took was delivered: sent again, it would be taken again.
+  manager.spawn(tasks("c please consume"));
+  const { reports: [consumed] } = await manager.wait(["c"], 10);
+  assert.match(consumed.error, /handled without starting a run/);
+  assert.equal(manager.get("c").pendingPrompt, "");
+});
+
+test("a first run stopped before it started keeps its task; a stopped continuation is dropped", async (t) => {
+  const { manager } = await setup(t);
+  manager.spawn(tasks("s preflight:400 original"));
+  await delay(100);
+  manager.stop(["s"]);
+  const { reports: [stopped] } = await manager.wait(["s"], 10);
+  assert.equal(stopped.state, "cancelled");
+  await manager.send("s", "extra");
+  const { reports: [resumed] } = await manager.wait(["s"], 10, undefined, true);
+  assert.match(resumed.text, /^reply to: preflight:400 original\n\nextra \|/);
+  // The same stop on a continuation drops its message, as a stop in the queue does.
+  await manager.send("s", "preflight:400 dropped");
+  await delay(100);
+  manager.stop(["s"]);
+  assert.equal((await manager.wait(["s"], 10)).reports[0].state, "cancelled");
+  await manager.send("s", "kept");
+  const { reports: [last] } = await manager.wait(["s"], 10, undefined, true);
+  assert.match(last.text, /^reply to: kept \|/);
 });
 
 test("stopping a run that has no process ends it instead of leaving it running", async (t) => {
@@ -647,16 +701,18 @@ test("wait all returns only when every target finished", async (t) => {
   assert.deepEqual(timed.pending, ["x"]);
 });
 
-test("isReady holds a report until its run batch finished; sends form their own batch", async (t) => {
+test("isReady holds completed reports for their batch, releases failed reports immediately, and separates sends", async (t) => {
   const { manager } = await setup(t);
-  manager.spawn(tasks("a quick", "b slow:800 long"));
+  manager.spawn(tasks("a quick", "b slow:800 long", "f fail now"));
   manager.spawn(tasks("c quick"));
   const deadline = Date.now() + 5000;
-  while (manager.outbox.length < 2 && Date.now() < deadline) await delay(20);
+  while (manager.outbox.length < 3 && Date.now() < deadline) await delay(20);
   const a = manager.outbox.find((r) => r.name === "a");
+  const f = manager.outbox.find((r) => r.name === "f");
   const c = manager.outbox.find((r) => r.name === "c");
-  assert.ok(a && c);
+  assert.ok(a && f && c);
   assert.equal(manager.isReady(a), false, "b of the same run still running");
+  assert.equal(manager.isReady(f), true, "failed reports deliver immediately without waiting on slower siblings");
   assert.equal(manager.isReady(c), true, "separate run call is its own batch");
   await manager.wait(["b"], 10, undefined, true);
   assert.equal(manager.isReady(a), true);
@@ -728,6 +784,18 @@ test("finished names can be reused; busy names cannot", async (t) => {
   assert.match(reports[0].text, /reply to: again \| history: again \|/);
 });
 
+test("a name reused within the same millisecond gets a session of its own", async (t) => {
+  const { manager } = await setup(t, { maxRunning: 1 });
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  manager.spawn(tasks("a slow:300 x", "b one"));
+  const first = manager.get("b").sessionId;
+  manager.stop(["b"]);
+  const [again] = manager.spawn(tasks("b two"));
+  clock.mock.restore();
+  assert.notEqual(again.sessionId, first);
+});
+
 test("a named wait ignores reports of a replaced same-name worker", async (t) => {
   const { manager } = await setup(t);
   manager.spawn(tasks("w first"));
@@ -739,6 +807,22 @@ test("a named wait ignores reports of a replaced same-name worker", async (t) =>
   assert.equal(reports.length, 1);
   assert.match(reports[0].text, /reply to: slow:400 second/);
   assert.equal(manager.outbox.length, 1, "old report stays for automatic delivery");
+  assert.equal(manager.outbox[0].replaced, true, "marked, so it does not read as the new worker's");
+});
+
+test("reusing the name of a stopped worker drops its undelivered cancellation", async (t) => {
+  const { manager } = await setup(t);
+  manager.spawn(tasks("w slow:5000 long"));
+  await delay(300);
+  manager.stop(["w"]);
+  const deadline = Date.now() + 5000;
+  while (!manager.outbox.length && Date.now() < deadline) await delay(20);
+  assert.equal(manager.outbox[0]?.state, "cancelled");
+  manager.spawn(tasks("w again"));
+  assert.deepEqual(manager.outbox, [], "it would read as the new worker being cancelled");
+  const { reports: [report] } = await manager.wait(["w"], 10);
+  assert.equal(report.state, "done");
+  assert.equal(report.replaced, undefined);
 });
 
 test("send stops waiting for a slow steer reply on abort and still tracks the run", async (t) => {
@@ -873,4 +957,70 @@ test("dispose ends waits and terminates processes that ignore stdin EOF", async 
   assert.equal(alive(pid), false);
   assert.throws(() => manager.get("nope"), /No subagent/);
   await assert.rejects(manager.send("s", "x"), /shut down/);
+});
+
+test("dispose waits for a process that was already detached and is still closing", async (t) => {
+  const { manager, lines } = await setup(t);
+  manager.spawn(tasks("s ignoreterm first"));
+  await manager.wait(["s"], 10);
+  const [{ pid }] = (await lines()).filter((line) => line.argv);
+  // Frees the idle process: no worker holds it any more, and it ignores EOF and SIGTERM.
+  manager.stop(["s"]);
+  assert.equal(manager.get("s").rpc, undefined);
+  assert.equal(alive(pid), true);
+  await manager.dispose();
+  assert.equal(alive(pid), false);
+});
+
+test("closing a process leaves no timer that keeps a one-shot parent alive", () => {
+  const rpcModule = new URL("../extensions/subagents/rpc.ts", import.meta.url).href;
+  const script = `
+    import { RpcProcess } from ${JSON.stringify(rpcModule)};
+    const rpc = new RpcProcess([], { cwd: process.cwd(), env: process.env, invocation: { command: process.execPath, prefix: [${JSON.stringify(fake)}] }, graceMs: 5000 }, () => {});
+    await rpc.request({ type: "get_state" });
+    await rpc.close();
+  `;
+  const started = Date.now();
+  const result = spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--experimental-strip-types", "--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(Date.now() - started < 3000, `exited after ${Date.now() - started} ms`);
+});
+
+test("RpcProcess.request rejects immediately when stdin is no longer writable", async (t) => {
+  const { manager } = await setup(t);
+  manager.spawn(tasks("w first"));
+  await manager.wait(["w"], 10);
+  const rpc = manager.get("w").rpc;
+  // End stdin directly while alive flag has not yet flipped via close().
+  rpc.child.stdin.end();
+  await delay(20);
+  const started = Date.now();
+  await assert.rejects(rpc.request({ type: "get_state" }, 30_000), /not running/);
+  assert.ok(Date.now() - started < 200);
+});
+
+test("pruneSubagentDirs drops expired and excess sibling session dirs while keeping current and files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "subagents-prune-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const oldTime = new Date(now - 10 * 24 * 60 * 60_000);
+  const recentTime = new Date(now - 60_000);
+  const makeSession = async (name, time) => {
+    const dir = join(root, name);
+    await mkdir(dir);
+    await writeFile(join(dir, "report.md"), "x");
+    await utimes(join(dir, "report.md"), time, time);
+    await utimes(dir, time, time);
+  };
+  await makeSession("current", oldTime);
+  await makeSession("expired", oldTime);
+  await makeSession("recent-1", new Date(now - 300_000));
+  await makeSession("recent-2", new Date(now - 200_000));
+  await makeSession("recent-3", recentTime);
+  await writeFile(join(root, "keep-file.txt"), "ok");
+
+  await pruneSubagentDirs(root, "current", { maxAgeMs: 7 * 24 * 60 * 60_000, maxSessions: 3, now });
+  const remaining = (await readdir(root)).sort();
+  // Keeps current (even if old), non-dir files, and 2 newest non-expired siblings (maxSessions - 1).
+  assert.deepEqual(remaining, ["current", "keep-file.txt", "recent-2", "recent-3"]);
 });

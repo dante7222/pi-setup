@@ -81,10 +81,11 @@ export class RpcProcess {
       this.child.on("error", (error) => { this.appendStderr(`${error.message}\n`); if (!this.child.pid) finish(null, null); });
     });
     // Strict LF framing: readline would also split on U+2028/U+2029 inside JSON strings.
-    const decoder = new StringDecoder("utf8");
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let buffer = "";
     this.child.stdout.on("data", (chunk: Buffer) => {
-      buffer += decoder.write(chunk);
+      buffer += stdoutDecoder.write(chunk);
       let newline: number;
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newline).replace(/\r$/, "");
@@ -92,7 +93,17 @@ export class RpcProcess {
         if (line.trim()) this.line(line, onEvent);
       }
     });
-    this.child.stderr.on("data", (chunk: Buffer) => this.appendStderr(chunk.toString("utf8")));
+    this.child.stdout.on("end", () => {
+      buffer += stdoutDecoder.end();
+      const tail = buffer.replace(/\r$/, "");
+      buffer = "";
+      if (tail.trim()) this.line(tail, onEvent);
+    });
+    this.child.stderr.on("data", (chunk: Buffer) => this.appendStderr(stderrDecoder.write(chunk)));
+    this.child.stderr.on("end", () => {
+      const tail = stderrDecoder.end();
+      if (tail) this.appendStderr(tail);
+    });
     this.child.stdin.on("error", () => {});
   }
 
@@ -131,10 +142,11 @@ export class RpcProcess {
   }
 
   request<T = unknown>(command: Record<string, unknown> & { type: string }, timeoutMs = 30_000): Promise<T> {
-    if (!this.alive) return Promise.reject(new Error("Worker process is not running."));
+    if (!this.alive || !this.child.stdin.writable) return Promise.reject(new Error("Worker process is not running."));
     const id = `r${++this.sequence}`;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcTimeoutError(`RPC ${command.type} timed out.`)); }, timeoutMs);
+      timer.unref();
       this.pending.set(id, { resolve: resolve as (data: unknown) => void, reject, timer });
       this.write({ ...command, id });
     });
@@ -163,6 +175,12 @@ export class RpcProcess {
       // Referenced timers: callers await this, and once the leader exited nothing else
       // keeps the event loop alive. The whole sequence is bounded by twice the grace.
       const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      // Until the leader exits, at most `ms`. The timer is cleared at exit: left pending it would
+      // keep the parent's event loop, and so a one-shot `pi -p`, open for the rest of the grace.
+      const exitedWithin = (ms: number) => new Promise<void>((resolve) => {
+        const handle = setTimeout(resolve, ms);
+        void this.exited.then(() => { clearTimeout(handle); resolve(); });
+      });
       const settle = async (ms: number) => {
         const deadline = Date.now() + ms;
         while (this.groupAlive() && Date.now() < deadline) await sleep(50);
@@ -175,7 +193,7 @@ export class RpcProcess {
       this.child.stdin.end();
       // Pi's shutdown also finishes pending writes such as a refreshed OAuth token, and a
       // cut-off write breaks that login everywhere. Give it the full grace.
-      await Promise.race([this.exited, sleep(this.graceMs)]);
+      await exitedWithin(this.graceMs);
       if (this.groupAlive()) {
         // Ends a stuck Pi 1.5.0 at once. Later versions ignore a single signal during
         // shutdown (and stop their bash groups on it), hence the same grace before SIGKILL.
@@ -185,7 +203,7 @@ export class RpcProcess {
           await settle(1000);
         }
       }
-      await Promise.race([this.exited, sleep(1000)]);
+      await exitedWithin(1000);
       liveProcesses().delete(this);
     })();
   }

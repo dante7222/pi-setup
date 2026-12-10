@@ -5,19 +5,21 @@ import { validateToolArguments } from "@earendil-works/pi-ai";
 import subagents, { formatStarted } from "../extensions/subagents/index.ts";
 import { formatReport, formatReports, reportLimits } from "../extensions/subagents/report.ts";
 import { SubagentManager } from "../extensions/subagents/manager.ts";
+import { systemPrompt } from "../extensions/subagents/tasks.ts";
 import workerPrompt from "../extensions/subagents/worker-prompt.ts";
 
 // Tests may themselves run inside a subagent, which sets this for its own process.
 delete process.env.PI_SUBAGENT;
 
 function fakePi() {
-  const registered = { tools: [], commands: [], handlers: {}, renderers: [], messages: [] };
+  const registered = { tools: [], commands: [], handlers: {}, renderers: [], messages: [], usages: [] };
   const pi = {
     registerTool(tool) { registered.tools.push(tool); },
     registerCommand(name, command) { registered.commands.push({ name, command }); },
     registerMessageRenderer(type) { registered.renderers.push(type); },
     on(event, handler) { registered.handlers[event] = handler; },
     sendMessage(message, options) { registered.messages.push({ message, options }); },
+    appendUsage(record) { registered.usages.push(record); },
     getThinkingLevel() { return "high"; },
   };
   return { pi, registered };
@@ -67,12 +69,13 @@ test("registers one compact tool, a command and a report renderer", () => {
   assert.equal(tool.name, "subagents");
   // An orchestrating tool: codemode scripts must not drive it (or hold a worker in wait).
   assert.equal(tool.exposure, "model-only");
+  assert.equal(tool.executionMode, "sequential");
   // Keep the declaration small: the parent pays for it on every request.
   const size = JSON.stringify({ d: tool.description, p: tool.parameters, g: tool.promptGuidelines, s: tool.promptSnippet }).length;
   assert.ok(size < 1900, `tool declaration is ${size} bytes`);
   assert.deepEqual(registered.commands.map((c) => c.name), ["subagents"]);
   assert.deepEqual(registered.renderers, ["subagent-report"]);
-  for (const event of ["session_start", "session_shutdown", "before_agent_start", "agent_settled"]) assert.ok(registered.handlers[event], event);
+  for (const event of ["session_start", "session_shutdown", "before_agent_start", "agent_settled", "message_start", "ui_prompt_start", "ui_prompt_end"]) assert.ok(registered.handlers[event], event);
 });
 
 test("keeps provider-friendly enum schemas and optional task fields", () => {
@@ -131,13 +134,48 @@ test("print and JSON modes return the reports from run and send, since nothing c
   }
 });
 
-test("/subagents shows cost to the user; the model-facing list does not", async (t) => {
-  const worker = { task: { name: "a", role: "worker" }, state: "idle", total: { tokens: 12_000, cost: 0.456 } };
-  const { tool, ctx, registered } = withFakeManager(t, "cost", { workers: new Map([["a", worker]]) });
-  assert.equal((await tool.execute("id", { action: "list" }, undefined, undefined, ctx)).content[0].text, "a worker idle 12k");
+test("wait and stop take a single name in place of names instead of targeting every subagent", async (t) => {
+  const calls = [];
+  const { tool, ctx } = withFakeManager(t, "single-name", {
+    stop: (names) => { calls.push(["stop", names]); return names; },
+    wait: async (names) => { calls.push(["wait", names]); return { reports: [], pending: names }; },
+    workers: new Map([["a", {}], ["b", {}]]),
+  });
+  const run = (params) => tool.execute("id", params, undefined, undefined, ctx);
+  assert.equal((await run({ action: "stop", name: "a" })).content[0].text, "stopping: a");
+  assert.match((await run({ action: "wait", name: "a", seconds: 0 })).content[0].text, /pending: a$/);
+  await run({ action: "stop", name: "a", names: ["b"] });
+  await run({ action: "stop" });
+  await run({ action: "wait", seconds: 0 });
+  assert.deepEqual(calls, [["stop", ["a"]], ["wait", ["a"]], ["stop", ["b"]], ["stop", ["a", "b"]], ["wait", []]]);
+});
+
+test("/subagents shows cost, supports show <name> and completions; list shows elapsed, pending report and error", async (t) => {
+  const now = Date.now();
+  const idle = { sessionId: "s-idle", task: { name: "a", role: "worker" }, state: "idle", total: { tokens: 12_000, cost: 0.456 }, report: report("a", { path: "/r/a-1.md", text: "summary body" }) };
+  const running = { sessionId: "s-run", task: { name: "b", role: "reviewer" }, state: "running", runStarted: now - 15_000, tool: "bash", total: { tokens: 4_000, cost: 0.1 } };
+  const failed = { sessionId: "s-fail", task: { name: "c", role: "tester" }, state: "failed", total: { tokens: 2_000, cost: 0.05 }, report: report("c", { state: "failed", error: "tests failed\nline 2" }) };
+  const outbox = [report("a", { sessionId: "s-idle" })];
+  const { tool, ctx, registered } = withFakeManager(t, "cost", { outbox, workers: new Map([["a", idle], ["b", running], ["c", failed]]) });
+  const listText = (await tool.execute("id", { action: "list" }, undefined, undefined, ctx)).content[0].text;
+  assert.match(listText, /^a worker idle 12k \[report pending\]$/m);
+  assert.match(listText, /^b reviewer running \(bash\) 1[456]s 4k$/m);
+  assert.match(listText, /^c tester failed 2k: tests failed line 2$/m);
   const notices = [];
-  await registered.commands[0].command.handler("", { ...ctx, ui: { notify: (message) => notices.push(message) } });
-  assert.equal(notices[0], "a worker idle 12k $0.46\nauto-wake: on");
+  const cmd = registered.commands[0].command;
+  await cmd.handler("", { ...ctx, ui: { notify: (message) => notices.push(message) } });
+  assert.match(notices[0], /a worker idle 12k \[report pending\] \$0\.46/);
+  assert.match(notices[0], /auto-wake: on$/);
+  await cmd.handler("show a", { ...ctx, ui: { notify: (message) => notices.push(message) } });
+  assert.match(notices[1], /\[subagent a done 1s 1k tok\]\nsummary body\npath: \/r\/a-1\.md$/);
+  assert.deepEqual(cmd.getArgumentCompletions(" ").map((item) => item.value), ["show", "stop", "auto"]);
+  assert.deepEqual(cmd.getArgumentCompletions("sh").map((item) => item.value), ["show"]);
+  assert.deepEqual(cmd.getArgumentCompletions("show ").map((item) => item.value), ["show a", "show b", "show c"]);
+  assert.deepEqual(cmd.getArgumentCompletions("stop a").map((item) => item.value), ["stop all", "stop a"]);
+  assert.deepEqual(cmd.getArgumentCompletions("auto ").map((item) => item.value), ["auto on", "auto off"]);
+  assert.equal(cmd.getArgumentCompletions("show a "), null);
+  assert.equal(cmd.getArgumentCompletions("show a extra"), null);
+  assert.equal(cmd.getArgumentCompletions("auto on "), null);
 });
 
 test("the worker extension asks once for a missing final report and stops idle cache warming", () => {
@@ -213,7 +251,7 @@ test("run rejects unknown and ambiguous models before starting anything", async 
   const run = (model) => tool.execute("id", { action: "run", tasks: [{ name: "x", task: "t", model }] }, undefined, undefined, ctx);
   const unknown = await run("nope");
   assert.equal(unknown.isError, true);
-  assert.match(unknown.content[0].text, /Unknown or unauthenticated model "nope"/);
+  assert.match(unknown.content[0].text, /Unknown or unauthenticated model "nope"\. Omit model to inherit the parent's, or use one of: a\/gpt-6-astra, b\/gpt-6-astra, c\/solo\.$/);
   assert.match((await run("gpt-6-astra")).content[0].text, /ambiguous: a\/gpt-6-astra, b\/gpt-6-astra/);
   assert.equal((await tool.execute("id", { action: "list" }, undefined, undefined, ctx)).content[0].text, "No subagents.");
   assert.match((await tool.execute("id", { action: "send", name: "x", message: "m" }, undefined, undefined, ctx)).content[0].text, /No subagent named "x"/);
@@ -252,6 +290,27 @@ test("reports are delivered only while the parent is idle, batched, and never du
   registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
   assert.equal(registered.messages.length, 3);
   assert.deepEqual(registered.messages[2].options, { triggerTurn: true });
+  assert.equal(outbox.length, 0);
+});
+
+test("a batch whose delivery throws goes back to the outbox for the next attempt", async (t) => {
+  const outbox = [];
+  const fake = { outbox, take: taker(outbox), isReady: () => true, stop: () => [], workers: new Map(), setHooks() {}, dispose: async () => {} };
+  globalThis[Symbol.for("ventris.pi-subagents.managers")].set("undelivered", { manager: fake, interrupted: false, runOwned: new Set() });
+  const { pi, registered } = fakePi();
+  const deliver = pi.sendMessage;
+  pi.sendMessage = () => { throw new Error("session is being replaced"); };
+  subagents(pi);
+  const ctx = fakeCtx({ sessionId: "undelivered" });
+  registered.handlers.session_start({ type: "session_start", reason: "reload" }, ctx);
+  t.after(() => registered.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" }));
+  outbox.push(report("a"), report("b"));
+  assert.doesNotThrow(() => registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx));
+  assert.deepEqual(outbox.map((item) => item.name), ["a", "b"]);
+  pi.sendMessage = deliver;
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+  assert.equal(registered.messages.length, 1);
+  assert.match(registered.messages[0].message.content, /\[subagent a done[\s\S]*\[subagent b done/);
   assert.equal(outbox.length, 0);
 });
 
@@ -396,6 +455,18 @@ test("truncation keeps whole lines from the start and the end and names the omit
   assert.ok(body.join("\n").length - body[markerAt].length <= 3000);
 });
 
+test("a body only slightly over its limit is delivered whole, since the marker would make it longer", () => {
+  const lines = (count) => Array.from({ length: count }, (_, i) => `line ${String(i + 1).padStart(3, "0")} ${"x".repeat(41)}`).join("\n");
+  // One 50-character line over the limit: cutting it would save less than the marker adds.
+  const slightly = lines(59);
+  assert.ok(slightly.length > 3000);
+  assert.equal(formatReport(report("r", { text: slightly })), `[subagent r done 1s 1k tok]\n${slightly}`);
+  const clearly = lines(70);
+  const cut = formatReport(report("r", { text: clearly }));
+  assert.match(cut, /\[truncated lines/);
+  assert.ok(cut.length < clearly.length);
+});
+
 test("a first line longer than the head budget is cut, not dropped", () => {
   const text = `${"S".repeat(2500)}\nmiddle\n${"m".repeat(2000)}\nVERDICT: ok`;
   const body = formatReport(report("r", { text })).split("\n").slice(1);
@@ -404,15 +475,176 @@ test("a first line longer than the head budget is cut, not dropped", () => {
   assert.equal(body.at(-1), "VERDICT: ok");
 });
 
-test("reports delivered together share one body budget", () => {
+test("reports delivered together share one strict body budget", () => {
   assert.deepEqual(reportLimits([5000, 5000, 5000, 5000]), [3000, 3000, 3000, 3000]);
   assert.deepEqual(reportLimits(Array(8).fill(9000)), Array(8).fill(1500));
-  assert.deepEqual(reportLimits(Array(16).fill(9000)), Array(16).fill(800), "every report keeps a minimum");
+  assert.deepEqual(reportLimits(Array(16).fill(9000)), Array(16).fill(750), "wide batches stay within the shared 12k budget");
   // Short reports keep their text and leave their share to a long one.
   assert.equal(reportLimits([...Array(7).fill(500), 9000])[7], 3000);
   const wide = formatReports(Array.from({ length: 16 }, (_, i) => report(`r${i}`, { text: "y\n".repeat(4000) })));
   assert.equal(wide.views.length, 16);
-  assert.ok(wide.text.length < 16 * 1000, `batch text is ${wide.text.length} chars`);
+  assert.ok(wide.text.length < 16 * 950, `batch text is ${wide.text.length} chars`);
+  // Up to 8 reports that met the worker's target stay whole without cutting.
+  const onTarget = formatReports(Array.from({ length: 8 }, (_, i) => report(`r${i}`, { text: "z".repeat(1500) })));
+  assert.ok(onTarget.views.every((view) => view.body === "z".repeat(1500)));
+  assert.match(systemPrompt("worker"), /aim under 1500 characters/);
+});
+
+test("truncation omits nonexistent file paths when saving the full report failed", () => {
+  const cut = formatReport(report("r", { path: undefined, text: "line\n".repeat(1000) }));
+  assert.match(cut, /\[truncated lines \d+-\d+ of 1001; full report unavailable on disk\]/);
+  assert.doesNotMatch(cut, /read offset=/);
+});
+
+test("ui_prompt_start defers report delivery until ui_prompt_end", async (t) => {
+  const outbox = [];
+  const { registered } = withFakeManager(t, "ui-prompt", { outbox, take: taker(outbox) });
+  registered.handlers.ui_prompt_start({ type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm" });
+  outbox.push(report("a"));
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: false });
+  assert.equal(registered.messages.length, 0, "do not interrupt an active UI prompt");
+  assert.equal(outbox.length, 1);
+  registered.handlers.ui_prompt_end({ type: "ui_prompt_end", reason: "ui_prompt", kind: "confirm" });
+  assert.equal(registered.messages.length, 1);
+  assert.equal(outbox.length, 0);
+});
+
+test("flushes immediately when no active workers remain, and records usage via pi.appendUsage", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let liveHooks;
+  const outbox = [];
+  const { registered } = withFakeManager(t, "immediate-usage", {
+    outbox,
+    take: taker(outbox),
+    setHooks(hooks) { liveHooks = hooks; },
+  });
+  const usage = { input: 100, output: 50, cacheRead: 20, cacheWrite: 10, totalTokens: 180, cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 } };
+  const done = report("a", { provider: "openai", model: "gpt-6", usage });
+  outbox.push(done);
+  liveHooks.report(done);
+  assert.equal(registered.usages.length, 1);
+  assert.deepEqual(registered.usages[0], { kind: "subagent", provider: "openai", model: "gpt-6", usage, note: "a (done)" });
+  // Flushes on the next tick (0ms) when no other worker is active.
+  t.mock.timers.tick(5);
+  assert.equal(registered.messages.length, 1);
+});
+
+test("recovers silently rejected triggerTurn deliveries across multiple batches and slow compaction, without duplicating confirmed ones", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const outbox = [];
+  const branch = [];
+  const { ctx, registered } = withFakeManager(t, "recover", { outbox, take: taker(outbox) });
+  ctx.sessionManager.getBranch = () => branch;
+  // Two batches fail asynchronously before RECOVERY_CHECK_MS; neither may overwrite the other.
+  outbox.push(report("a"));
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+  outbox.push(report("b"));
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+  assert.equal(registered.messages.length, 2);
+  // Another extension's custom before_agent_start must not cancel recovery.
+  registered.handlers.before_agent_start({ type: "before_agent_start", messageType: "custom" }, ctx);
+  // Slow compaction keeps session busy past the first check; recovery retries once idle.
+  ctx.state.idle = false;
+  t.mock.timers.tick(3000);
+  assert.equal(registered.messages.length, 2);
+  ctx.state.idle = true;
+  t.mock.timers.tick(3000);
+  assert.equal(registered.messages.length, 4);
+  assert.equal(registered.messages[2].options.triggerTurn, false);
+  assert.equal(registered.messages[3].options.triggerTurn, false);
+  assert.equal(registered.messages[2].message.content, registered.messages[0].message.content);
+  assert.equal(registered.messages[3].message.content, registered.messages[1].message.content);
+  // A confirmed delivery (message_start with matching content) must not trigger a duplicate recovery send.
+  outbox.push(report("c"));
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+  assert.equal(registered.messages.length, 5);
+  registered.handlers.message_start({ type: "message_start", message: { role: "custom", customType: "subagent-report", content: registered.messages[4].message.content } });
+  t.mock.timers.tick(3000);
+  assert.equal(registered.messages.length, 5);
+});
+
+test("usage of reports finishing during /reload detach is recorded on adoption", async (t) => {
+  const hookSets = [];
+  const outbox = [];
+  const fake = { outbox, take: taker(outbox), isReady: () => true, stop: () => [], workers: new Map(), setHooks(hooks) { hookSets.push(hooks); }, dispose: async () => {} };
+  const managers = globalThis[Symbol.for("ventris.pi-subagents.managers")];
+  managers.set("reload-usage", { manager: fake, interrupted: false, runOwned: new Set() });
+  const first = fakePi();
+  subagents(first.pi);
+  const ctx = fakeCtx({ sessionId: "reload-usage" });
+  first.registered.handlers.session_start({ type: "session_start", reason: "reload" }, ctx);
+  await first.registered.handlers.session_shutdown({ type: "session_shutdown", reason: "reload" });
+  const detachedHooks = hookSets.at(-1);
+  const usage = { input: 50, output: 25, cacheRead: 0, cacheWrite: 0, totalTokens: 75, cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 } };
+  const finished = report("during-reload", { provider: "openai", model: "gpt-6", usage });
+  outbox.push(finished);
+  detachedHooks.report(finished);
+  const second = fakePi();
+  subagents(second.pi);
+  second.registered.handlers.session_start({ type: "session_start", reason: "reload" }, ctx);
+  t.after(() => second.registered.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" }));
+  assert.equal(second.registered.usages.length, 1);
+  assert.equal(second.registered.usages[0].note, "during-reload (done)");
+});
+
+test("session_shutdown resets interrupted state even when no manager was created", async () => {
+  const outbox = [report("a")];
+  const { registered, ctx } = loaded({ sessionId: "reset-empty" });
+  registered.handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
+  await registered.handlers.session_shutdown({ type: "session_shutdown", reason: "new" });
+  // Start a fresh session on the same extension instance with a fake manager: wake must be enabled again.
+  globalThis[Symbol.for("ventris.pi-subagents.managers")].set("reset-next", {
+    manager: { outbox, take: taker(outbox), isReady: () => true, stop: () => [], workers: new Map(), setHooks() {}, dispose: async () => {} },
+    interrupted: false,
+    runOwned: new Set(),
+  });
+  const nextCtx = fakeCtx({ sessionId: "reset-next" });
+  registered.handlers.session_start({ type: "session_start", reason: "reload" }, nextCtx);
+  assert.equal(registered.messages.length, 1);
+  assert.equal(registered.messages[0].options.triggerTurn, true);
+  await registered.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
+});
+
+test("widget resolves virtual model contextWindow from physical responseModel", async (t) => {
+  let widgetFactory;
+  const virtualModel = { provider: "router", id: "auto", name: "Auto Router", contextWindow: 0 };
+  const physicalModel = { provider: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", contextWindow: 200_000 };
+  const worker = {
+    task: { name: "rev", role: "reviewer", model: "router/auto" },
+    responseModel: { provider: "anthropic", id: "claude-opus-5-5" },
+    thinking: "high",
+    state: "running",
+    contextTokens: 100_000,
+    total: { tokens: 10_000, cost: 0 },
+  };
+  let liveHooks;
+  const { registered } = withFakeManager(t, "virtual-widget", {
+    workers: new Map([["rev", worker]]),
+    setHooks(hooks) { liveHooks = hooks; },
+  });
+  const ctx = {
+    ...fakeCtx({ sessionId: "virtual-widget", mode: "tui" }),
+    hasUI: true,
+    modelRegistry: {
+      find: (provider, id) => [virtualModel, physicalModel].find((m) => m.provider === provider && m.id === id),
+      getAvailable: () => [virtualModel, physicalModel],
+    },
+    ui: {
+      setStatus() {},
+      setWidget(_key, factory) { widgetFactory = factory; },
+      notify() {},
+    },
+  };
+  globalThis[Symbol.for("ventris.pi-subagents.managers")].set("virtual-widget", {
+    manager: { outbox: [], take: () => [], isReady: () => true, stop: () => [], workers: new Map([["rev", worker]]), setHooks(hooks) { liveHooks = hooks; }, dispose: async () => {} },
+    interrupted: false,
+    runOwned: new Set(),
+  });
+  registered.handlers.session_start({ type: "session_start", reason: "reload" }, ctx);
+  assert.ok(widgetFactory && liveHooks);
+  const theme = { fg: (_c, text) => text, bold: (text) => text };
+  const lines = widgetFactory({ requestRender() {} }, theme).render(120);
+  assert.match(lines[1], /Opus 5\.5 high.*50%/);
 });
 
 test("reports show edited files relative to the parent cwd, overlaps, and partial runs", () => {
@@ -420,6 +652,11 @@ test("reports show edited files relative to the parent cwd, overlaps, and partia
   assert.equal(text, "[subagent r done partial 1s 1k tok]\nedited: src/a.ts, /elsewhere/b.ts\noverlap: src/a.ts (x, y)\nr ok");
   const many = formatReport(report("r", { files: Array.from({ length: 15 }, (_, i) => `/tmp/f${i}.ts`) }), 3000, "/tmp");
   assert.match(many, /^edited: f0\.ts, .*f11\.ts, \+3 more$/m);
+  // Overlaps are capped too: files like the edited list, and the names per file.
+  const names = ["a", "b", "c", "d", "e", "f"];
+  const crowded = formatReport(report("r", { overlaps: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`/tmp/f${i}.ts`, names])) }), 3000, "/tmp");
+  assert.match(crowded, /^overlap: f0\.ts \(a, b, c, d, \+2 more\), .*f11\.ts \(a, b, c, d, \+2 more\), \+3 more$/m);
+  assert.equal(formatReport(report("r", { replaced: true })), "[subagent r (replaced) done 1s 1k tok]\nr ok");
   // Reports from a manager adopted across /reload may lack the new fields.
   assert.equal(formatReport(report("r")), "[subagent r done 1s 1k tok]\nr ok");
 });

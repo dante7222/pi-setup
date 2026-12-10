@@ -1,6 +1,6 @@
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const ROLES = {
   worker: "Complete the assigned task. Report changes, validation and remaining risks.",
@@ -14,12 +14,13 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 export type Thinking = (typeof THINKING_LEVELS)[number];
 
 /**
- * Roles that must not mutate files run with a read-only tool allowlist and without
- * skills or MCP, which also keeps their bootstrap prompt small. `bash` stays for git
- * and search, so read-only is still partly enforced by the prompt.
+ * `reviewer` runs with a minimal local allowlist (`read,bash`) and no skills or MCP.
+ * `explorer` keeps MCP (so it uses `--exclude-tools edit,write,subagents` rather than
+ * `--tools`, which would hide `codemode`, `tool_search`, and `direct` MCP tools) and
+ * skips skills. `worker` and `tester` keep both skills and MCP. `bash` stays for git
+ * and search (`rg`, `fd`, `ls`), so read-only is still partly enforced by the prompt.
  */
-const READ_ONLY_ROLES: ReadonlySet<Role> = new Set(["reviewer", "explorer"]);
-const READ_ONLY_TOOLS = ["read", "grep", "find", "ls", "bash"];
+const REVIEWER_TOOLS = ["read", "bash"];
 
 export interface TaskInput {
   name: string;
@@ -55,6 +56,13 @@ export interface Defaults {
 
 export const NAME = "[a-z][a-z0-9-]{0,31}";
 const NAME_PATTERN = new RegExp(`^${NAME}$`);
+/** Length workers are asked to keep their report under; the parent never cuts a report that met it. */
+export const REPORT_TARGET_CHARS = 1500;
+
+/** Error for a `run` name that a queued or running subagent holds; says how to go on. */
+export function busyName(name: string): string {
+  return `Name "${name}" is already in use by a queued or running subagent: send to it or pick another name.`;
+}
 
 /** `~` and `~/x` as the home directory, like Pi's tools. */
 export function expandHome(path: string): string {
@@ -65,7 +73,8 @@ export function validateTasks(inputs: readonly TaskInput[], defaults: Defaults, 
   const names = new Set<string>();
   return inputs.map((input) => {
     if (!NAME_PATTERN.test(input.name)) throw new Error(`Invalid name "${input.name}": use lowercase a-z, 0-9, - (max 32, starts with a letter).`);
-    if (names.has(input.name) || taken.has(input.name)) throw new Error(`Name "${input.name}" is already in use.`);
+    if (names.has(input.name)) throw new Error(`Name "${input.name}" is already in use by another task of this run.`);
+    if (taken.has(input.name)) throw new Error(busyName(input.name));
     names.add(input.name);
     if (!input.task.trim()) throw new Error(`Task for "${input.name}" is empty.`);
     const role = (input.role ?? "worker") as Role;
@@ -84,8 +93,16 @@ export function validateTasks(inputs: readonly TaskInput[], defaults: Defaults, 
     // A missing cwd would surface as a spawn ENOENT that names the node binary.
     if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`cwd for "${input.name}" is not a directory: ${cwd}`);
     // A headless worker cannot ask, so an undecided project would load without its .pi resources
-    // even when the parent trusts it for this session. Elsewhere Pi decides on its own.
-    return { name: input.name, task: input.task, role, model, thinking, cwd, ...(cwd === resolve(defaults.cwd) && defaults.trusted !== undefined ? { trusted: defaults.trusted } : {}) };
+    // even when the parent trusts it for this session. Canonicalize so symlinks escaping the
+    // trusted root do not inherit trust, while subdirectories inside it do.
+    let trusted: boolean | undefined;
+    if (defaults.trusted !== undefined) {
+      try {
+        const rel = relative(realpathSync(resolve(defaults.cwd)), realpathSync(cwd));
+        if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) trusted = defaults.trusted;
+      } catch { /* fail closed when canonicalization fails */ }
+    }
+    return { name: input.name, task: input.task, role, model, thinking, cwd, ...(trusted !== undefined ? { trusted } : {}) };
   });
 }
 
@@ -96,7 +113,7 @@ export function systemPrompt(role: Role): string {
     "You have no access to the parent conversation; the task message is self-contained.",
     "Do not commit. You cannot ask questions: state assumptions or report blockers.",
     "You may receive follow-up messages later; answer each one with a fresh concise report.",
-    "Only your final message is delivered: end with a concise, complete report (aim under 1500 characters, include critical evidence such as file:line). No preamble.",
+    `Only your final message is delivered: end with a concise, complete report (aim under ${REPORT_TARGET_CHARS} characters, include critical evidence such as file:line). No preamble.`,
   ].join("\n");
 }
 
@@ -108,9 +125,15 @@ export function rpcArgs(task: Task, session: { id: string; dir: string }, prompt
   if (task.model) args.push("--model", task.model);
   if (task.thinking) args.push("--thinking", task.thinking);
   if (task.trusted !== undefined) args.push(task.trusted ? "--approve" : "--no-approve");
-  // Workers never orchestrate. Extensions still load in read-only roles (e.g. bash
-  // timeouts); the allowlist only drops their tools.
-  if (READ_ONLY_ROLES.has(task.role)) args.push("--no-skills", "--no-mcp", "--tools", READ_ONLY_TOOLS.join(","));
+  // Workers are headless and plain() prevents slash templates: themes and prompt
+  // templates can never be used.
+  args.push("--no-themes", "--no-prompt-templates");
+  // Workers never orchestrate. Extensions still load (e.g. bash timeouts, custom
+  // providers). `reviewer` stays strictly local and minimal; `explorer` keeps MCP
+  // (avoiding `--tools`, which would hide codemode/tool_search/direct MCP tools);
+  // `worker` and `tester` keep both skills and MCP.
+  if (task.role === "reviewer") args.push("--no-skills", "--no-mcp", "--tools", REVIEWER_TOOLS.join(","));
+  else if (task.role === "explorer") args.push("--no-skills", "--exclude-tools", "edit,write,subagents");
   else args.push("--exclude-tools", "subagents");
   // An extension rather than --append-system-prompt keeps APPEND_SYSTEM.md discovery.
   args.push("-e", promptExtension);

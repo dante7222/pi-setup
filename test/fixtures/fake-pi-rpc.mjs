@@ -11,6 +11,7 @@
 //   "crash ..."          exit with code 3 mid-run, after writing to stderr
 //   "ignoreterm ..."     ignore SIGTERM (cleanup escalation)
 //   "reject ..."         refuse the prompt with an error response
+//   "refuseonce ..."     refuse the prompt the first time it is seen in FAKE_PI_LOG, also across processes
 //   "...consume..."      report the prompt as handled by an extension, without a run
 //   "slowsteer:<ms>"     delay steering before queueing (async input-handler race)
 //   "...rejectsteer..."  reject the steering request without queueing it
@@ -21,7 +22,7 @@
 //   "editfail:<path>"    an edit tool call on <path> that fails
 // Replies echo the prompt, steering, history and argv for assertions.
 import { spawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
 const log = process.env.FAKE_PI_LOG;
@@ -38,7 +39,7 @@ let lastPrompt = "";
 const history = [];
 
 const usage = { input: 10, output: 5, cacheRead: 900, cacheWrite: 3, totalTokens: 1500, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } };
-const assistant = (text, stopReason = "stop", errorMessage) => ({ role: "assistant", content: text ? [{ type: "text", text }] : [], stopReason, usage, ...(errorMessage ? { errorMessage } : {}) });
+const assistant = (text, stopReason = "stop", errorMessage) => ({ role: "assistant", provider: "fake", model: "fake-model", content: text ? [{ type: "text", text }] : [], stopReason, usage, ...(errorMessage ? { errorMessage } : {}) });
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function run(message) {
@@ -70,6 +71,16 @@ async function run(message) {
     out({ type: "tool_execution_end", toolName: "edit", toolCallId, isError: kind === "editfail" });
   }
   out({ type: "tool_execution_start", toolName: "bash", toolCallId: "t1", args: {} });
+  if (message.includes("paralleltools")) {
+    out({ type: "tool_execution_start", toolName: "read", toolCallId: "t2", args: { path: "a.ts" } });
+    await delay(100);
+    out({ type: "tool_execution_end", toolName: "read", toolCallId: "t2", isError: false });
+  }
+  if (message.includes("compact")) {
+    out({ type: "compaction_start", reason: "threshold" });
+    await delay(100);
+    out({ type: "compaction_end", reason: "threshold", result: { estimatedTokensAfter: 500, usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 } } }, aborted: false, willRetry: false });
+  }
   // A partial answer before the slow part, so aborted runs have text to keep.
   if (slow) out({ type: "message_end", message: { ...assistant("partial progress", "toolUse"), content: [{ type: "text", text: "partial progress" }, { type: "toolCall", id: "t1" }] } });
   await Promise.race([delay(slow ? Number(slow[1]) : 20), abort]);
@@ -92,6 +103,12 @@ let preflighting = false;
 async function prompt(command, reply) {
   // Like Pi while compacting: refuse any prompt with an error response.
   if (command.message.startsWith("reject")) { out({ id: command.id, type: "response", command: "prompt", success: false, error: "Cannot submit a prompt while compaction is in progress." }); return; }
+  // Like a failed preflight (no network, no credentials): nothing reaches the session.
+  if (command.message.startsWith("refuseonce") && log && !readFileSync(log, "utf8").includes('"refused"')) {
+    record({ refused: true });
+    out({ id: command.id, type: "response", command: "prompt", success: false, error: "Authentication failed." });
+    return;
+  }
   if (command.message.includes("consume")) { reply({ disposition: "handled" }); return; }
   // Pi is already busy during preflight: a bare prompt is rejected, a steer is queued.
   if (running || preflighting) {
