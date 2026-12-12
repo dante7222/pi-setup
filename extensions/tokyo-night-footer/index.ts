@@ -29,6 +29,7 @@ import {
 } from "./git-status.ts";
 import type { StatusLineState } from "./state.ts";
 import {
+  currentAgentTitle,
   LEGACY_SESSION_NAME_STATUS_KEY,
   LEGACY_TPS_STATUS_KEY,
   PRIME_AGENT_WIDGET_KEY,
@@ -77,16 +78,33 @@ export default function (pi: ExtensionAPI): void {
     primeAgentWidgetText: undefined,
     runtimeActive: false,
     runtimeGeneration: 0,
+    sessionTitle: undefined,
     titleGenerationAbortController: new AbortController(),
     titleGenerationInFlight: false,
     titleGenerationAttempts: 0,
   };
   let requestRender: (() => void) | undefined;
+  let unsubscribeTurnEnd: (() => void) | undefined;
+  let working = false;
+  let animateIdle = false;
+  let idleFrame = false;
   let starTimer: ReturnType<typeof setInterval> | undefined;
   const stopStar = () => {
     clearInterval(starTimer);
     starTimer = undefined;
     state.starFrame = undefined;
+    idleFrame = false;
+  };
+  const updateStar = () => {
+    if (!state.footerData || (!working && !animateIdle)) return stopStar();
+    if (starTimer) return;
+    state.starFrame = 0;
+    starTimer = setInterval(() => {
+      state.starFrame = ((state.starFrame ?? 0) + 1) % STAR_FRAMES.length;
+      idleFrame = !working;
+      requestRender?.();
+    }, STAR_FRAME_MS);
+    starTimer.unref();
   };
   let requestHeadersObserved = false;
   let requestClockLocked = false;
@@ -124,14 +142,23 @@ export default function (pi: ExtensionAPI): void {
     ctx: ExtensionContext,
     submittedPrompt?: string,
   ): void => {
-    if (!state.runtimeActive || state.titleGenerationInFlight || pi.getSessionName()) return;
+    if (!state.runtimeActive || state.titleGenerationInFlight) return;
+    const session = currentAgentTitle(pi, ctx, state);
+    if (session.name) return;
     // Each attempt is an extra LLM call; a model that keeps returning
     // unusable titles must not cost one per turn for the whole session.
     if (state.titleGenerationAttempts >= MAX_TITLE_ATTEMPTS) return;
 
-    const prompt =
-      (submittedPrompt === undefined ? undefined : normalizeAgentTitle(submittedPrompt)) ??
-      firstUserPrompt(ctx.sessionManager.getBranch());
+    let prompt = submittedPrompt === undefined ? undefined : normalizeAgentTitle(submittedPrompt);
+    if (!prompt) {
+      // Raw entries (including projection.sourceEntry) still carry omitted and
+      // superseded prompts. Without projection, wait for a fresh submission.
+      const cached = tracking.projection;
+      const messages = cached?.sessionId === session.sessionId && cached.leafId === ctx.sessionManager.getLeafId()
+        ? cached.messages
+        : ctx.sessionManager.buildSessionProjection?.().messages;
+      if (messages) prompt = firstUserPrompt(messages);
+    }
     const model = ctx.model;
     if (!prompt || !model) return;
 
@@ -143,17 +170,25 @@ export default function (pi: ExtensionAPI): void {
     state.titleGenerationInFlight = true;
     state.titleGenerationAttempts++;
 
-    void generateAgentTitle(ctx.modelRegistry, model, prompt, signal)
+    const ownsSession = () => state.runtimeActive && state.runtimeGeneration === runtimeGeneration &&
+      ctx.sessionManager.getSessionId() === session.sessionId;
+    void generateAgentTitle(ctx.modelRegistry, model, prompt, signal, (result) => {
+      // Pi resolves setup failures to empty assistant messages. Keep actual
+      // usage even when a physical provider aborts or rejects the request.
+      if (!ownsSession() || result.api === "pi-virtual") return;
+      const { usage } = result;
+      if (usageTokenTotal(usage) <= 0 && !(usage.cost?.total > 0)) return;
+      pi.appendUsage?.({
+        kind: "session_title",
+        provider: result.provider,
+        model: result.responseModel ?? result.model,
+        usage,
+      });
+    })
       .then((title) => {
-        if (
-          !title ||
-          signal.aborted ||
-          !state.runtimeActive ||
-          state.runtimeGeneration !== runtimeGeneration
-        ) {
-          return;
-        }
-        if (!pi.getSessionName()) pi.setSessionName(title);
+        if (!title || signal.aborted || !ownsSession() || pi.getSessionName()) return;
+        state.sessionTitle = undefined;
+        pi.setSessionName(title);
       })
       .catch(() => {
         // Title generation is best-effort; leave the session unnamed so a later
@@ -176,6 +211,14 @@ export default function (pi: ExtensionAPI): void {
     for (const timer of bashRefreshTimers) clearTimeout(timer);
     bashRefreshTimers.clear();
     stopStar();
+    working = false;
+    animateIdle = process.env.PI_TOKYO_NIGHT_IDLE_ANIMATION === "1";
+    // Register only after the mode check: Pi builds an actionable boundary
+    // preview whenever a turn_end handler exists, even for a no-op handler.
+    unsubscribeTurnEnd ??= pi.on("turn_end", () => {
+      tracking.requestStartedAt = undefined;
+      refreshGitStatus(true);
+    });
     state.latestTps = undefined;
     state.latestTtftMs = undefined;
     state.contextEstimate = undefined;
@@ -191,6 +234,9 @@ export default function (pi: ExtensionAPI): void {
     tracking.provenUsage = undefined;
     tracking.usageLoadedContextTokens = undefined;
     tracking.requestSystemPromptOverride = undefined;
+    tracking.projection = undefined;
+    tracking.contextRevision = 0;
+    tracking.requestContextRevision = 0;
     snapshotContextUsage(ctx);
     tracking.contextLeafId = ctx.sessionManager.getLeafId?.();
     refreshCompactionThreshold(ctx);
@@ -201,6 +247,7 @@ export default function (pi: ExtensionAPI): void {
     state.primeAgentWidgetText = undefined;
     state.runtimeActive = true;
     state.runtimeGeneration++;
+    state.sessionTitle = undefined;
     state.titleGenerationAbortController.abort();
     state.titleGenerationAbortController = new AbortController();
     state.titleGenerationInFlight = false;
@@ -233,21 +280,13 @@ export default function (pi: ExtensionAPI): void {
       state.footerData = footerData;
       const unsubscribe = footerData.onBranchChange(branchChanged);
 
-      // The star spins all the time, like Claude Code's spinner. pi-tui redraws
-      // only the changed border line, and its own loader ticks at 80 ms.
-      stopStar();
-      state.starFrame = 0;
-      const timer = setInterval(() => {
-        state.starFrame = ((state.starFrame ?? 0) + 1) % STAR_FRAMES.length;
-        tui.requestRender();
-      }, STAR_FRAME_MS);
-      timer.unref();
-      starTimer = timer;
-
+      updateStar();
       return new EmptyFooter(() => {
-        if (starTimer === timer) stopStar();
         unsubscribe();
-        if (state.footerData === footerData) state.footerData = undefined;
+        if (state.footerData === footerData) {
+          state.footerData = undefined;
+          stopStar();
+        }
         if (requestRender === render) requestRender = undefined;
       });
     });
@@ -261,7 +300,10 @@ export default function (pi: ExtensionAPI): void {
         ctx,
         state,
         () => {
-          refreshGitStatus();
+          // Natural paints pick up external edits after the TTL. Opting into
+          // decorative idle frames must not turn them into a Git poller.
+          if (!idleFrame || !state.gitStatus.fetchedAt) refreshGitStatus();
+          idleFrame = false;
           checkContextEntries();
         },
         (render) => {
@@ -290,6 +332,8 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("agent_start", (_event, ctx) => {
     if (!state.runtimeActive) return;
+    working = true;
+    updateStar();
     // This runs after every extension's before_agent_start handler, so both the
     // effective system prompt and active tool schemas match the agent request.
     refreshLoadedContext(ctx);
@@ -301,7 +345,7 @@ export default function (pi: ExtensionAPI): void {
     if (!state.runtimeActive) return;
     // Request boundaries may walk canonical history; rendering never does.
     refreshContextEntries(ctx);
-    if (ctx.sessionManager.getLeafId?.() !== tracking.projectionLeafId) rebuildProjectedContext(ctx);
+    if (ctx.sessionManager.getLeafId?.() !== tracking.projection?.leafId) rebuildProjectedContext(ctx);
     tracking.requestContextRevision = tracking.contextRevision;
     // This request already contains every persisted shell result before it.
     tracking.contextLeafId = ctx.sessionManager.getLeafId?.();
@@ -514,20 +558,24 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("turn_end", () => {
-    tracking.requestStartedAt = undefined;
-    refreshGitStatus(true);
-  });
   pi.on("agent_settled", (_event, ctx) => {
-    // Boundary handlers/recovery can append context edits/compactions after the last turn
-    // notification, including when there will be no further model request.
-    checkContextEntries();
+    if (!state.runtimeActive) return;
+    working = false;
+    updateStar();
+    // Boundary handlers/recovery can append entries after the last turn,
+    // including when there will be no further model request.
+    refreshContextEntries(ctx);
     maybeGenerateAgentTitle(ctx);
     requestRender?.();
   });
-  pi.on("session_info_changed", () => requestRender?.());
+  pi.on("session_info_changed", () => {
+    state.sessionTitle = undefined;
+    requestRender?.();
+  });
   pi.on("model_select", (_event, ctx) => {
     if (!state.runtimeActive) return;
+    if (tracking.requestStartedAt !== undefined) tracking.contextRevision++;
+    tracking.contextLeafId = ctx.sessionManager.getLeafId?.();
     state.latestTps = undefined;
     state.latestTtftMs = undefined;
     tracking.requestStartedAt = undefined;
@@ -571,6 +619,9 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     state.runtimeActive = false;
     state.runtimeGeneration++;
+    state.sessionTitle = undefined;
+    if (typeof unsubscribeTurnEnd === "function") unsubscribeTurnEnd();
+    unsubscribeTurnEnd = undefined;
     state.latestTps = undefined;
     state.latestTtftMs = undefined;
     tracking.requestFirstTokenAt = undefined;
@@ -596,7 +647,7 @@ export default function (pi: ExtensionAPI): void {
     state.contextUsageSnapshot = undefined;
     state.responseModel = undefined;
     tracking.contextLeafId = undefined;
-    tracking.projectionLeafId = undefined;
+    tracking.projection = undefined;
     tracking.registeredLoadedContextTokens = undefined;
     tracking.runSystemPromptOptions = undefined;
     tracking.provenUsage = undefined;

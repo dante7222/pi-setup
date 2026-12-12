@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   type ContextEvent,
   type SessionProjection,
@@ -79,61 +80,32 @@ export function assistantMatchesModel(
   );
 }
 
-type AssistantBlock = AssistantMessage["content"][number];
-
-// Only canonical anchors (provenUsage, from the session projection) are cached.
-// Request messages are clones that Pi shares across context and
-// context_with_system handlers, which may mutate them in place: always
-// recompute their shapes.
-const anchorShapes = new WeakMap<AssistantMessage, readonly string[]>();
-
-function argumentsLength(block: Extract<AssistantBlock, { type: "toolCall" }>): number {
-  try {
-    return JSON.stringify(block.arguments)?.length ?? 0;
-  } catch {
-    return -1;
-  }
+export interface UsageAnchor {
+  message: AssistantMessage;
+  prefix: readonly ContextMessage[];
 }
 
-function blockShape(block: AssistantBlock): string {
-  return block.type === "text"
-    ? `text:${block.text.length}`
-    : block.type === "thinking"
-      ? `thinking:${block.thinking.length}:${block.redacted === true}`
-      : `toolCall:${block.id}:${block.name}:${argumentsLength(block)}`;
-}
-
-function anchorShape(anchor: AssistantMessage): readonly string[] {
-  let shape = anchorShapes.get(anchor);
-  if (!shape) {
-    shape = anchor.content.map(blockShape);
-    anchorShapes.set(anchor, shape);
+/** Pi clones the request and shares it between both context hooks. Compare it
+ * afresh at each boundary, not just the assistant: a handler can prune or edit
+ * earlier input while leaving that response untouched. System deltas are priced
+ * separately. Avoid traversing extension-only details and nested tool records. */
+function matchesUsageAnchor(messages: readonly ContextMessage[], index: number, anchor: UsageAnchor): boolean {
+  if (!isDeepStrictEqual(messages[index], anchor.message)) return false;
+  let position = 0;
+  for (let i = 0; i < index; i++) {
+    const message = messages[i]!;
+    if (message.role === "system") continue;
+    const expected = anchor.prefix[position++];
+    if (!expected || expected.role !== message.role || expected.timestamp !== message.timestamp) return false;
+    if (expected === message) continue;
+    if (message.role === "toolResult" && expected.role === "toolResult") {
+      if (message.toolCallId !== expected.toolCallId || message.toolName !== expected.toolName ||
+          message.isError !== expected.isError || !isDeepStrictEqual(message.content, expected.content)) return false;
+    } else if (message.role === "custom" && expected.role === "custom") {
+      if (message.customType !== expected.customType || !isDeepStrictEqual(message.content, expected.content)) return false;
+    } else if (!isDeepStrictEqual(message, expected)) return false;
   }
-  return shape;
-}
-
-/**
- * Request messages are structured clones of canonical history, so identity
- * fails. Compare response identity fields plus a cheap content shape (block
- * types, text/thinking lengths, tool-call ids/names/argument sizes) rather than
- * serializing whole messages every request. The shape check rejects
- * request-local transforms that keep the metadata but replace the content,
- * whose usage would no longer describe this request.
- */
-function sameAssistantResponse(message: ContextMessage, anchor: AssistantMessage): boolean {
-  if (message.role !== "assistant") return false;
-  if (!(message.timestamp === anchor.timestamp &&
-    message.responseId === anchor.responseId &&
-    message.provider === anchor.provider &&
-    message.model === anchor.model &&
-    message.stopReason === anchor.stopReason &&
-    usageTokenTotal(message.usage) === usageTokenTotal(anchor.usage) &&
-    message.content.length === anchor.content.length)) return false;
-  const expected = anchorShape(anchor);
-  for (let index = 0; index < expected.length; index++) {
-    if (blockShape(message.content[index]!) !== expected[index]) return false;
-  }
-  return true;
+  return position === anchor.prefix.length;
 }
 
 export function estimateRequestContextTokens(
@@ -142,7 +114,7 @@ export function estimateRequestContextTokens(
   model: ContextModelIdentity,
   authoritativeLoadedContextTokens: number | undefined,
   allowUsage = true,
-  provenUsage?: AssistantMessage,
+  provenUsage?: UsageAnchor,
 ): ContextTokenEstimate {
   // Replay patches/removals/checkpoints, rather than counting every historical
   // declaration or replacing prepared descriptions with tool registrations.
@@ -161,13 +133,9 @@ export function estimateRequestContextTokens(
   }
 
   const usageMessage = usageIndex === -1 ? undefined : messages[usageIndex]!;
-  // A request-local transform may remove/replace the canonical anchor. Do not
-  // apply that anchor's loaded-system baseline to a different response.
-  const matchesProvenUsage = provenUsage === undefined || usageMessage === provenUsage ||
-    (usageMessage !== undefined && sameAssistantResponse(usageMessage, provenUsage));
   if (
-    allowUsage && matchesProvenUsage && usageMessage?.role === "assistant" &&
-    assistantMatchesModel(usageMessage, model)
+    allowUsage && usageMessage?.role === "assistant" && assistantMatchesModel(usageMessage, model) &&
+    (!provenUsage || matchesUsageAnchor(messages, usageIndex, provenUsage))
   ) {
     let trailingTokens = 0;
     for (let index = usageIndex + 1; index < messages.length; index++) {
@@ -215,7 +183,7 @@ export function estimateProjectedContext(
   estimate: ContextTokenEstimate;
   invalidated: boolean;
   loadedContextTokens: number;
-  provenUsage: AssistantMessage | undefined;
+  provenUsage: UsageAnchor | undefined;
   usageLoadedContextTokens: number | undefined;
 } {
   const positions = new Map(branch.map((entry, index) => [entry.id, index]));
@@ -243,7 +211,10 @@ export function estimateProjectedContext(
     }
   }
   const invalidated = barrier >= 0 && usagePosition <= barrier;
-  const provenUsage = usagePosition > barrier ? usage : undefined;
+  const provenUsage = usage && usagePosition > barrier ? {
+    message: usage,
+    prefix: projection.messages.slice(0, usageMessageIndex).filter((message) => message.role !== "system"),
+  } : undefined;
   const usageLoadedContextTokens = usage ? estimateSystemContextTokens(
     projection.messages.slice(0, usageMessageIndex + 1),
   ) : undefined;

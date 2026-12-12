@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { contextLevel } from "../shared/context-level.ts";
 import type { Role } from "./tasks.ts";
 
 export interface WidgetRow {
@@ -16,6 +17,7 @@ export interface WidgetRow {
   /** Tokens in the subagent's current context (latest response), not cumulative usage. */
   contextTokens?: number;
   contextWindow?: number;
+  compactionReserve?: number;
 }
 
 const BAR_CELLS = 10;
@@ -58,11 +60,6 @@ export function shortModelName(name: string): string {
   return name.replace(/^Claude /, "").replace(/\s+\((Global|US|EU|AU|APAC|JP)\)$/, "").trim();
 }
 
-/** Same thresholds as the Tokyo Night footer's context segment. */
-function contextColor(percent: number): ThemeColor {
-  return percent > 90 ? "error" : percent > 70 ? "warning" : "success";
-}
-
 const FINISHED: Partial<Record<WidgetRow["state"], ThemeColor>> = { done: "success", failed: "error", cancelled: "warning" };
 
 function contextCell(row: WidgetRow, theme: Theme): string {
@@ -74,7 +71,8 @@ function contextCell(row: WidgetRow, theme: Theme): string {
   if (!row.contextWindow) return theme.fg("dim", formatTokens(tokens));
   const percent = Math.min(100, (tokens / row.contextWindow) * 100);
   const filled = Math.min(BAR_CELLS, Math.max(1, Math.round((percent / 100) * BAR_CELLS)));
-  const color = contextColor(percent);
+  const level = contextLevel(tokens, row.contextWindow, row.compactionReserve);
+  const color = level === "normal" ? "success" : level;
   const bar = theme.fg(color, "━".repeat(filled)) + theme.fg("dim", "━".repeat(BAR_CELLS - filled));
   return `${bar} ${theme.fg(color, `${Math.round(percent)}%`.padStart(4))}`;
 }

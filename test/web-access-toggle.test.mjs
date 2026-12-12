@@ -46,6 +46,17 @@ test("distinguishes default, disabled, and indeterminate filtered registrations"
   assert.equal(getWebAccessState(["npm:pi-mcp-adapter"]), undefined);
 });
 
+test("matches only the exact npm package and retains version ranges and tags", () => {
+  for (const spec of ["next", "^1.0.0", ">=1.0.0 <2.0.0"]) {
+    const source = `npm:pi-web-access@${spec}`;
+    assert.deepEqual(setWebAccessEnabled([source], false), [{ source, autoload: false }]);
+  }
+  for (const source of ["npm:pi-web-access@", "npm:pi-web-access-other@1", "./pi-web-access"]) {
+    assert.equal(getWebAccessState([source]), undefined);
+    assert.equal(setWebAccessEnabled([source], false), undefined);
+  }
+});
+
 test("changes package loading without removing its registration", () => {
   const packages = ["../../pi-setup", "npm:pi-web-access@0.13.0"];
   assert.deepEqual(setWebAccessEnabled(packages, false), [
@@ -92,6 +103,7 @@ test("slash command selects the opposite state and reloads Pi", async () => {
     const ctx = {
       cwd: projectDirectory,
       hasUI: true,
+      isIdle: () => true,
       isProjectTrusted: () => true,
       reload: async () => {
         reloads++;

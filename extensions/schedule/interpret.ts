@@ -6,7 +6,7 @@
 // never truncate, reword or add to the task.
 import type { Api, Model, UserMessage } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { DAY_NAMES, formatDateTime } from "./parse.ts";
+import { DAY_NAMES, formatDateTime, parseTiming, TIME_LIMIT } from "./parse.ts";
 
 const MAX_INPUT_CHARS = 2000;
 
@@ -20,9 +20,11 @@ Output only JSON: {"timing": "<timing>", "words": "<the timing words exactly as 
 - on YYYY-MM-DD HH:MM                                          one-shot, absolute
 - every <N>m | every <N>h                                      fixed interval from now
 - cron "<minute> <hour> <day-of-month> <month> <day-of-week>"  calendar recurrence, day-of-week 0=Sunday
+For a bounded recurrence, append "for <N>m", "for <N>h" or "for <N>d" to the interval or cron expression, e.g. "every 5m for 1h". The duration runs from now, including a slot exactly at the end.
+A run count ("twice", "3 times") requires an exact limit. A frequency ("twice a day") alone does not.
 Cron runs when day-of-month OR day-of-week matches if both are set; for "the first Monday" use day-of-week 1#1 with day-of-month *.
 <words> is one contiguous span copied character for character from the request, covering every timing word and nothing of the task.
-If the request has no timing or no task, output {"error": "<short reason>"}.`;
+Never drop a limit, time zone or other qualifier. If the timing is ambiguous, cannot be expressed exactly, or there is no timing or no task, output {"error": "<short reason>"}.`;
 }
 
 export function parseInterpretation(text: string): { timing: string; words: string } {
@@ -61,6 +63,11 @@ export async function interpretSchedule(registry: ModelRegistry, model: Model<Ap
   if (result.stopReason === "error") throw new Error(`Interpreting the schedule failed: ${result.errorMessage ?? "model error"}`);
   const output = result.content.filter((block): block is { type: "text"; text: string } => block.type === "text").map((block) => block.text).join("\n");
   const { timing, words } = parseInterpretation(output);
+  // Check the request, not just `words`: the model may have omitted the limit from both fields.
+  if (TIME_LIMIT.test(text)) {
+    const { schedule } = parseTiming(timing, now);
+    if (schedule.kind !== "once" && schedule.until === undefined) throw new Error("The model omitted the schedule's time limit. Rephrase it.");
+  }
   const prompt = promptWithout(text, words);
   if (!prompt) throw new Error(`The model read the timing as "${words}", which does not match your text, or nothing is left for the prompt. Rephrase it.`);
   return { timing, prompt };

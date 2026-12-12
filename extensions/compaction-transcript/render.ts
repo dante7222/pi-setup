@@ -25,7 +25,7 @@ interface ReadingTurn {
   thinking: string[];
 }
 
-function userText(content: UserContent): string[] {
+function textBlocks(content: UserContent | StoredAssistant["content"]): string[] {
   if (typeof content === "string") return [content];
 
   const text: string[] = [];
@@ -45,7 +45,7 @@ export function resolveTranscriptTitle(
   for (const entry of entries) {
     if (entry.type !== "message" || entry.message.role !== "user") continue;
 
-    for (const text of userText(entry.message.content)) {
+    for (const text of textBlocks(entry.message.content)) {
       const normalizedText = text.replace(/\s+/g, " ").trim();
       if (!normalizedText) continue;
 
@@ -59,7 +59,7 @@ export function resolveTranscriptTitle(
   return "Conversation Transcript";
 }
 
-function markdownBoundary(text: string): string {
+function markdownBoundary(text: string, separator = "<!-- pi-transcript-response-boundary -->"): string {
   // Parse the body rather than counting delimiter characters inside code. Root
   // separators end lists/quotes; root fences and raw HTML blocks need a closer
   // first or they would consume the status/answer of the following attempt.
@@ -82,7 +82,21 @@ function markdownBoundary(text: string): string {
       if (tag && !new RegExp(`</${tag}\\s*>`, "i").test(raw)) close = `</${tag}>`;
     }
   }
-  return `${close ? `${close}\n\n` : ""}<!-- pi-transcript-response-boundary -->`;
+  return `${close ? `${close}\n\n` : ""}${separator}`;
+}
+
+/** Only projected user/assistant text. A split compaction or omission can leave
+ * an assistant message with no preceding question, so render roles independently. */
+export function renderSharedTranscript(messages: StoredMessage[]): string {
+  const sections = ["# Conversation"];
+  for (const message of messages) {
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const text = textBlocks(message.content).join("\n\n");
+    if (!text.trim()) continue;
+    sections.push(message.role === "user" ? "## User" : "## Assistant", text, markdownBoundary(text, "---"));
+  }
+  if (sections.length === 1) sections.push("_(No readable conversation text in the current projection.)_");
+  return `${sections.join("\n\n")}\n`;
 }
 
 function assistantText(message: StoredAssistant): Pick<ReadingTurn, "response" | "thinking"> {
@@ -120,7 +134,7 @@ function readingTurns(entries: SessionEntry[]): ReadingTurn[] {
 
     if (entry.message.role === "user") {
       currentTurn = {
-        question: userText(entry.message.content),
+        question: textBlocks(entry.message.content),
         response: [],
         thinking: [],
       };

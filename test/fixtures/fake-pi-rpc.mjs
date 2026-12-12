@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-// Minimal stand-in for `pi --mode rpc`, modelled on Pi 1.5.0 semantics:
+// Minimal stand-in for `pi --mode rpc`, modelled on Pi 1.10.0 semantics:
 // - `prompt` replies after preflight; `prompt` with streamingBehavior queues while
 //   running and starts a run while idle; a bare prompt while running fails.
 // - `abort` is a no-op before agent_start and otherwise replies after settlement.
 // Prompt text drives behaviour:
 //   "slow:<ms> ..."      run for <ms> before replying
 //   "preflight:<ms> ..." delay before agent_start (abort-during-startup window)
+//   "buffered ..."       hold settlement until next prompt; fake_wait_settled waits for the buffer
+//   "hold ..."           pause prompt processing until fake_resume (optional "precompact" before acceptance)
+//   "on-eof ..."         deliver a queued or started reply during asynchronous shutdown
+//   "exit-after ..."     settle, then acknowledge the prompt and exit
 //   "fail ..."           reply with a provider error
 //   "dialog ..."         send a confirm dialog first and wait for its cancellation
 //   "crash ..."          exit with code 3 mid-run, after writing to stderr
@@ -22,7 +26,8 @@
 //   "editfail:<path>"    an edit tool call on <path> that fails
 // Replies echo the prompt, steering, history and argv for assertions.
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 const log = process.env.FAKE_PI_LOG;
@@ -34,10 +39,20 @@ let running = false;
 let steering = [];
 let abortRun;
 let settled = Promise.resolve();
+let bufferedSettlement;
+let resumePrompt;
+let replyOnEof;
 let dialogResolve;
 let lastPrompt = "";
 const history = [];
+// Test synchronization commands may arrive alongside the manager's startup
+// probe. They are barriers for the first prompt, not for the probe itself.
+const firstPrompt = Promise.withResolvers();
+const session = process.argv.includes("--session-id") && join(
+  process.argv[process.argv.indexOf("--session-dir") + 1], `fake_${process.argv[process.argv.indexOf("--session-id") + 1]}.jsonl`,
+);
 
+const users = session && existsSync(session) ? JSON.parse(readFileSync(session, "utf8")) : [];
 const usage = { input: 10, output: 5, cacheRead: 900, cacheWrite: 3, totalTokens: 1500, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } };
 const assistant = (text, stopReason = "stop", errorMessage) => ({ role: "assistant", provider: "fake", model: "fake-model", content: text ? [{ type: "text", text }] : [], stopReason, usage, ...(errorMessage ? { errorMessage } : {}) });
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,8 +63,12 @@ async function run(message) {
   let finished;
   settled = new Promise((resolve) => { finished = resolve; });
   history.push(message);
+  record({ started: message });
+  users.push(message);
+  if (session) writeFileSync(session, JSON.stringify(users));
   if (message.startsWith("ignoreterm")) process.on("SIGTERM", () => record({ ignored: "SIGTERM" }));
   out({ type: "agent_start" });
+  out({ type: "message_end", message: { role: "user", content: message } });
   let aborted = false;
   const abort = new Promise((resolve) => { abortRun = () => { aborted = true; resolve(); }; });
   if (message.startsWith("dialog")) {
@@ -95,12 +114,51 @@ async function run(message) {
   out({ type: "agent_end", messages: [reply], willRetry: false });
   running = false;
   abortRun = undefined;
-  out({ type: "agent_settled", aborted });
+  const settlement = { type: "agent_settled", aborted };
+  if (message.startsWith("buffered ")) bufferedSettlement = settlement;
+  else out(settlement);
   finished();
 }
 
 let preflighting = false;
 async function prompt(command, reply) {
+  if (bufferedSettlement) {
+    out(bufferedSettlement);
+    bufferedSettlement = undefined;
+  }
+  if (command.message === "synthetic events") {
+    reply({ disposition: "started" }); // The manager test supplies the run events.
+    return;
+  }
+  if (command.message.startsWith("on-eof ")) {
+    const disposition = command.message.slice("on-eof ".length);
+    if (disposition === "queued") steering.push(command.message);
+    replyOnEof = async () => {
+      reply({ disposition });
+      if (disposition === "started") await run(command.message);
+    };
+    return;
+  }
+  if (command.message.startsWith("exit-after ")) {
+    await run(command.message);
+    reply({ disposition: "started" });
+    process.stdin.unref();
+    return;
+  }
+  if (command.message.startsWith("hold ")) {
+    preflighting = true;
+    await new Promise((resolve) => { resumePrompt = resolve; });
+    preflighting = false;
+    command.message = command.message.slice("hold ".length);
+    if (command.message.startsWith("precompact ")) {
+      out({ type: "compaction_start", reason: "threshold" });
+      const queued = command.message === "precompact queued-by-extension";
+      if (queued) out({ type: "entry_appended", entry: { type: "usage", provider: "route", model: "extra", usage } });
+      out({ type: "compaction_end", reason: "threshold", result: { usage, estimatedTokensAfter: 500 } });
+      if (queued) { reply({ disposition: "queued" }); return; }
+      command.message = command.message.slice("precompact ".length);
+    }
+  }
   // Like Pi while compacting: refuse any prompt with an error response.
   if (command.message.startsWith("reject")) { out({ id: command.id, type: "response", command: "prompt", success: false, error: "Cannot submit a prompt while compaction is in progress." }); return; }
   // Like a failed preflight (no network, no credentials): nothing reaches the session.
@@ -150,8 +208,16 @@ process.stdin.on("data", (chunk) => {
       out({ id: command.id, type: "response", command: command.type, success: true, ...(data ? { data } : {}) });
     };
     switch (command.type) {
+      case "get_session_stats": reply({ userMessages: users.length }); break;
+      case "get_fork_messages": reply({ messages: users.map((text, i) => ({ text, entryId: String(i) })) }); break;
+      case "get_state":
+        if (!session) reply();
+        else void firstPrompt.promise.then(() => reply({ messageCount: history.length }));
+        break;
+      case "fake_wait_settled": void firstPrompt.promise.then(() => settled).then(() => reply()); break;
+      case "fake_resume": void firstPrompt.promise.then(() => { resumePrompt(); reply(); }); break;
       case "extension_ui_response": dialogResolve?.(); break;
-      case "prompt": void prompt(command, reply); break;
+      case "prompt": void prompt(command, reply); firstPrompt.resolve(); break;
       case "steer": void steer(command, reply); break;
       case "clear_queue": {
         if (lastPrompt.includes("rejectclear")) {
@@ -173,4 +239,10 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
-process.stdin.on("end", () => { if (!process.listenerCount("SIGTERM")) process.exit(0); });
+process.stdin.on("end", async () => {
+  if (replyOnEof) {
+    await settled;
+    await replyOnEof();
+  }
+  if (!process.listenerCount("SIGTERM")) process.exit(0);
+});

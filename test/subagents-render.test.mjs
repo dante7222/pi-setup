@@ -3,6 +3,7 @@ import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { loadThemeFromPath } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { renderCallLine, renderReports, renderResultText, reportDetails } from "../extensions/subagents/render.ts";
+import { formatReports } from "../extensions/subagents/report.ts";
 
 const theme = loadThemeFromPath(new URL("../themes/tokyo-night.json", import.meta.url).pathname, "truecolor");
 const plain = (value) => stripVTControlCharacters(value);
@@ -47,6 +48,30 @@ test("collapsed reports come from details, so body look-alike lines stay body te
   assert.ok(expanded.includes("error: quoted log line") && expanded.includes("partial text"));
   const long = plain(renderReports({ reports: [{ header: "h", state: "done", body: "y".repeat(500) }] }, false, theme)).split("\n")[1];
   assert.equal(long.length, 2 + 160);
+});
+
+test("model headers omit usage but collapsed and expanded TUI reports keep it, even for a condensed batch", () => {
+  const reports = Array.from({ length: 64 }, (_, i) => ({
+    name: `w${i}`, state: "done", seconds: 13, tokens: 15100, text: `Finding ${i}\n${"detail ".repeat(900)}`,
+    path: `/reports/parent-session/sub-w${i}-run-1.md`,
+  }));
+  const { text, views } = formatReports(reports);
+  assert.doesNotMatch(text, /13s|15k tok/);
+  for (const expanded of [false, true]) {
+    const rendered = plain(renderReports({ reports: views }, expanded, theme));
+    assert.equal(rendered.match(/13s 15k tok/g).length, reports.length);
+    assert.match(rendered, /Finding 63/);
+    if (expanded) assert.match(rendered, /\/reports\/parent-session\/sub-w63-run-1\.md/);
+    else assert.doesNotMatch(rendered, /detail /);
+  }
+});
+
+test("collapsed overlaps are one preview line; expansion retains all details", () => {
+  const overlap = `${"a".repeat(158)}\u{1D11E}\nlast.ts (b)`;
+  const reports = [{ header: "h", state: "done", overlap, body: "" }];
+  const collapsed = plain(renderReports({ reports }, false, theme));
+  assert.equal(collapsed, `h\noverlap: ${"a".repeat(158)}…`);
+  assert.equal(plain(renderReports({ reports }, true, theme)), `h\noverlap: ${overlap}`);
 });
 
 test("edited files and overlaps render under the header", () => {

@@ -30,7 +30,9 @@ parent.stdout.on("data", (chunk) => {
     if (event.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(event.method)) send({ type: "extension_ui_response", id: event.id, cancelled: true });
     if (event.type === "tool_execution_start") seen.toolCalls.push(`${event.toolName} ${JSON.stringify(event.args).slice(0, 240)}`);
     if (event.type === "agent_start") { seen.runs++; clearTimeout(settleTimer); }
+    // A worker finishing early can join the parent's final boundary instead of waking an idle session.
     if (event.type === "message_end" && event.message?.role === "custom" && event.message.customType === "subagent-report") seen.reportMessages.push(event.message.content);
+    if (event.type === "entry_appended" && event.entry?.type === "custom_message" && event.entry.customType === "subagent-report") seen.reportMessages.push(event.entry.content);
     if (event.type === "message_end" && event.message?.role === "assistant") {
       seen.finalText = (event.message.content ?? []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
     }
@@ -50,7 +52,7 @@ console.log("final parent text:", JSON.stringify(seen.finalText));
 const message = seen.reportMessages[0] ?? "";
 const ok = outcome === "woken"
   && seen.toolCalls.filter((call) => call.startsWith("subagents")).length === 1
-  && seen.reportMessages.length === 1 && /subagent fast done/.test(message) && /subagent slow done/.test(message)
+  && seen.reportMessages.length === 1 && /\[fast: done\]/.test(message) && /\[slow: done\]/.test(message)
   && seen.runs === 2 && /ALPHA/.test(seen.finalText) && /OMEGA/.test(seen.finalText);
 console.log(ok ? "PASS e2e one wake-up per batch" : "FAIL e2e one wake-up per batch");
 parent.stdin.end();

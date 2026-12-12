@@ -1,4 +1,5 @@
 import type { ExtensionContext, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
+import type { sessionBorderColor } from "./colors.ts";
 import type { ContextTokenEstimate } from "./context-usage.ts";
 import type { GitStatusTracker } from "./git-status.ts";
 
@@ -27,6 +28,7 @@ export interface StatusLineState {
   primeAgentWidgetText: string | undefined;
   runtimeActive: boolean;
   runtimeGeneration: number;
+  sessionTitle: { sessionId: string; name: string | undefined; border: ReturnType<typeof sessionBorderColor> } | undefined;
   titleGenerationAbortController: AbortController;
   titleGenerationInFlight: boolean;
   titleGenerationAttempts: number;

@@ -79,9 +79,10 @@ function sessionAccentHex(name: string): string {
   return TOKYO_NIGHT_SESSION_ACCENTS[hash % TOKYO_NIGHT_SESSION_ACCENTS.length]!;
 }
 
-export function sessionAccent(theme: Theme, name: string, text: string): string {
-  if (usesExactTokyoNight(theme)) {
-    return `${ansiForeground(sessionAccentHex(name))}${text}${RESET_FOREGROUND}`;
-  }
-  return theme.fg("borderAccent", text);
+export function sessionBorderColor(name: string | undefined): (theme: Theme, text: string) => string {
+  if (!name) return (theme, text) => theme.fg("border", text);
+  const accent = ansiForeground(sessionAccentHex(name));
+  return (theme, text) => usesExactTokyoNight(theme)
+    ? `${accent}${text}${RESET_FOREGROUND}`
+    : theme.fg("borderAccent", text);
 }

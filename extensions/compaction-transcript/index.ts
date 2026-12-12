@@ -5,7 +5,9 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { atomicWrite, inspectTarget, removeInspected } from "./files.ts";
 import {
+  renderSharedTranscript,
   renderTranscript,
   resolveTranscriptTitle,
   serializeActiveBranch,
@@ -13,8 +15,9 @@ import {
 
 interface TranscriptPaths {
   directory: string;
-  /** Matches every snapshot sidecar that belongs to this session. */
+  /** Names are candidates only. Verify each file before replacing or pruning. */
   rawPattern: RegExp;
+  snapshotId: string;
   legacyMarkdown: string;
   markdown: string;
   markdownSuffix: string;
@@ -48,15 +51,9 @@ function filenameSlug(value: string, maxBytes: number): string {
     : bounded;
 }
 
-function transcriptPaths(
-  sessionFile: string,
-  raw: string,
-  sessionId: string,
-  title: string,
-): TranscriptPaths {
-  const extension = path.extname(sessionFile);
-  const legacyStem = path.basename(sessionFile, extension);
-  const directory = path.join(path.dirname(sessionFile), "transcripts");
+function transcriptPaths(directory: string, snapshot: TranscriptSnapshot): TranscriptPaths {
+  const { sessionFile, raw, sessionId, title } = snapshot;
+  const legacyStem = path.basename(sessionFile, path.extname(sessionFile));
   const sessionKey = createHash("sha256").update(sessionId).digest("hex").slice(0, 12);
   const snapshotId = createHash("sha256").update(raw).digest("hex");
   const snapshotSuffix = `.${snapshotId}.active-branch.jsonl`;
@@ -70,60 +67,43 @@ function transcriptPaths(
     legacyMarkdown: path.join(directory, `${legacyStem}.md`),
     markdown: path.join(directory, `${readableStem}.md`),
     markdownSuffix: `--${sessionKey}.md`,
-    rawPattern: new RegExp(`--${sessionKey}\\.[a-f0-9]{64}\\.active-branch\\.jsonl$`),
+    rawPattern: new RegExp(`--${sessionKey}\\.([a-f0-9]{64})\\.active-branch\\.jsonl$`),
+    snapshotId,
     raw: path.join(directory, `${readableStem}${snapshotSuffix}`),
   };
 }
 
-async function atomicWrite(filePath: string, content: string): Promise<void> {
-  // Keep the temporary name short and in the same directory for atomic rename.
-  // Appending a UUID to a valid long destination can exceed NAME_MAX again.
-  const temporaryPath = path.join(path.dirname(filePath), `.pi-transcript-${randomUUID()}.tmp`);
-
-  try {
-    await fs.promises.writeFile(temporaryPath, content, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    await fs.promises.rename(temporaryPath, filePath);
-  } catch (error) {
-    await fs.promises.rm(temporaryPath, { force: true });
-    throw error;
-  }
-}
-
-async function removeSupersededMarkdown(paths: TranscriptPaths): Promise<void> {
-  const currentName = path.basename(paths.markdown);
-  const legacyName = path.basename(paths.legacyMarkdown);
-  const names = await fs.promises.readdir(paths.directory);
-  const superseded = names.filter(
-    (name) => name !== currentName && (name === legacyName || name.endsWith(paths.markdownSuffix)),
-  );
-  await Promise.all(
-    superseded.map((name) => fs.promises.rm(path.join(paths.directory, name), { force: true })),
-  );
-}
-
-/**
- * Keep the newest RETAINED_SNAPSHOTS sidecars of this session. The current one
- * is always kept because the published Markdown points at it.
- */
-async function pruneSnapshots(paths: TranscriptPaths): Promise<void> {
-  const currentName = path.basename(paths.raw);
-  const names = await fs.promises.readdir(paths.directory);
-  const older = names.filter((name) => name !== currentName && paths.rawPattern.test(name));
-  if (older.length < RETAINED_SNAPSHOTS) return;
-  const dated = await Promise.all(older.map(async (name) => {
-    try {
-      return { name, mtime: (await fs.promises.stat(path.join(paths.directory, name))).mtimeMs };
-    } catch {
-      return { name, mtime: -1 };
+async function cleanUp(paths: TranscriptPaths, sessionId: string): Promise<void> {
+  // A case-insensitive filesystem may list the old spelling after replacement.
+  // Protect the published files by their post-rename identities as well as by name.
+  const published = await Promise.all([fs.promises.lstat(paths.markdown), fs.promises.lstat(paths.raw)]);
+  const isPublished = (candidate: fs.Stats) =>
+    published.some((file) => file.dev === candidate.dev && file.ino === candidate.ino);
+  const currentName = path.basename(paths.markdown).normalize();
+  const legacyName = path.basename(paths.legacyMarkdown).normalize();
+  const currentRaw = path.basename(paths.raw).normalize();
+  const older: { file: string; digest: string }[] = [];
+  for (const name of await fs.promises.readdir(paths.directory)) {
+    const normalized = name.normalize();
+    if (normalized === currentName || normalized === currentRaw) continue;
+    if (normalized === legacyName || name.endsWith(paths.markdownSuffix)) {
+      const file = path.join(paths.directory, name);
+      const stat = await inspectTarget(file, sessionId).catch(() => undefined);
+      if (stat && !isPublished(stat)) await removeInspected(file, stat);
+    } else {
+      const digest = paths.rawPattern.exec(name)?.[1];
+      if (digest) older.push({ file: path.join(paths.directory, name), digest });
     }
-  }));
-  // Name breaks mtime ties on coarse-timestamp filesystems so pruning stays deterministic.
-  dated.sort((a, b) => b.mtime - a.mtime || b.name.localeCompare(a.name));
-  await Promise.all(dated.slice(RETAINED_SNAPSHOTS - 1).map(({ name }) =>
-    fs.promises.rm(path.join(paths.directory, name), { force: true })));
+  }
+  if (older.length < RETAINED_SNAPSHOTS) return;
+  const dated: { file: string; stat: fs.Stats }[] = [];
+  for (const { file, digest } of older) {
+    const stat = await inspectTarget(file, sessionId, digest).catch(() => undefined);
+    if (stat && !isPublished(stat)) dated.push({ file, stat });
+  }
+  // Name breaks mtime ties. Always retain the snapshot referenced by the current Markdown.
+  dated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || b.file.localeCompare(a.file));
+  for (const { file, stat } of dated.slice(RETAINED_SNAPSHOTS - 1)) await removeInspected(file, stat);
 }
 
 interface TranscriptSnapshot {
@@ -134,15 +114,22 @@ interface TranscriptSnapshot {
   title: string;
 }
 
+type ExportSnapshot = TranscriptSnapshot | { sessionFile: string; sharedMarkdown: string };
+
 /**
  * Read everything from ctx synchronously, before queueing. A queued export may
  * run after a session switch or reload, when the captured ctx is stale and
  * every getter throws.
  */
-function captureSnapshot(ctx: ExtensionContext): TranscriptSnapshot {
+function captureSnapshot(ctx: ExtensionContext, share: boolean): ExportSnapshot {
   const sessionFile = ctx.sessionManager.getSessionFile();
   if (sessionFile === undefined) {
     throw new Error("Cannot persist a transcript for an in-memory --no-session conversation");
+  }
+  if (share) {
+    // Never fall back to raw history, even for an empty or unavailable projection.
+    const { messages } = ctx.sessionManager.buildSessionProjection();
+    return { sessionFile, sharedMarkdown: renderSharedTranscript(messages) };
   }
   const entries = ctx.sessionManager.getBranch();
   return {
@@ -154,9 +141,21 @@ function captureSnapshot(ctx: ExtensionContext): TranscriptSnapshot {
   };
 }
 
-async function writeTranscript(snapshot: TranscriptSnapshot): Promise<TranscriptPaths> {
-  const { entries, raw, sessionFile, sessionId, title } = snapshot;
-  const paths = transcriptPaths(sessionFile, raw, sessionId, title);
+async function writeTranscript(snapshot: ExportSnapshot): Promise<string> {
+  const directory = path.join(path.dirname(snapshot.sessionFile), "transcripts");
+  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!(await fs.promises.lstat(directory)).isDirectory()) throw new Error(`Not a transcript directory: ${directory}`);
+  if (process.platform !== "win32") await fs.promises.chmod(directory, 0o700);
+
+  if ("sharedMarkdown" in snapshot) {
+    // The session name and the original first question may themselves be private.
+    const file = path.join(directory, `transcript-${randomUUID()}.share.md`);
+    await atomicWrite(file, snapshot.sharedMarkdown);
+    return file;
+  }
+
+  const { entries, raw, sessionId, title } = snapshot;
+  const paths = transcriptPaths(directory, snapshot);
   const markdown = renderTranscript({
     entries,
     generatedAt: new Date().toISOString(),
@@ -165,18 +164,15 @@ async function writeTranscript(snapshot: TranscriptSnapshot): Promise<Transcript
     title,
   });
 
-  await fs.promises.mkdir(paths.directory, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") await fs.promises.chmod(paths.directory, 0o700);
-
-  // The content-addressed sidecar is committed first. The stable Markdown file
-  // then acts as the atomic pointer to a complete, matching snapshot.
-  await atomicWrite(paths.raw, raw);
-  await atomicWrite(paths.markdown, markdown);
-  await removeSupersededMarkdown(paths);
-  // Pruning is best-effort: the export already succeeded at this point.
-  await pruneSnapshots(paths).catch(() => undefined);
-
-  return paths;
+  // Preflight both paths before publishing either. The Markdown is the atomic
+  // pointer to a complete, matching content-addressed sidecar.
+  const previous = await inspectTarget(paths.markdown, sessionId);
+  const sidecar = await inspectTarget(paths.raw, sessionId, paths.snapshotId);
+  await atomicWrite(paths.raw, raw, sidecar);
+  await atomicWrite(paths.markdown, markdown, previous);
+  // Cleanup is best-effort: the export already succeeded at this point.
+  await cleanUp(paths, sessionId).catch(() => undefined);
+  return paths.markdown;
 }
 
 /** Notification is best effort: a stale ctx throws on access, so never rethrow. */
@@ -188,19 +184,18 @@ function notify(ctx: ExtensionContext, message: string, type: "info" | "error"):
   }
 }
 
-async function exportAndNotify(ctx: ExtensionContext): Promise<void> {
+async function exportAndNotify(ctx: ExtensionContext, share = false): Promise<void> {
   try {
-    const snapshot = captureSnapshot(ctx);
-    const queuedExport = exportQueue.then(
-      () => writeTranscript(snapshot),
-      () => writeTranscript(snapshot),
-    );
+    const snapshot = captureSnapshot(ctx, share);
+    const queuedExport = exportQueue.then(() => writeTranscript(snapshot));
     exportQueue = queuedExport.then(
       () => undefined,
       () => undefined,
     );
-    const paths = await queuedExport;
-    notify(ctx, `Transcript updated: ${paths.markdown}`, "info");
+    const file = await queuedExport;
+    notify(ctx, share
+      ? `Review the Markdown source for secrets before sharing only this file (nothing uploaded): ${file}`
+      : `Transcript updated: ${file}`, "info");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     notify(ctx, `Transcript export failed: ${message}`, "error");
@@ -212,14 +207,46 @@ export default function compactionTranscript(pi: ExtensionAPI): void {
   // and must not export Obsidian transcripts on compaction.
   if (process.env.PI_SUBAGENT === "1") return;
 
-  pi.on("session_compact", async (_event, ctx) => {
-    await exportAndNotify(ctx);
+  // Pi 1.10 commits boundary proposals *after* turn_end / agent_before_settle
+  // handlers. Observe the committed suffix instead; entry_appended is SDK-only.
+  let observedLeaf: string | null | undefined;
+  function resetCursor(_event: unknown, ctx: ExtensionContext): void {
+    observedLeaf = ctx.sessionManager.getLeafId();
+  }
+  function reconcile(_event: unknown, ctx: ExtensionContext): Promise<void> | void {
+    const previous = observedLeaf;
+    observedLeaf = ctx.sessionManager.getLeafId();
+    if (previous === undefined) return;
+    let id = observedLeaf;
+    while (id !== null && id !== previous) {
+      const entry = ctx.sessionManager.getEntry(id);
+      if (!entry) return;
+      if (entry.type === "compaction") return exportAndNotify(ctx);
+      id = entry.parentId;
+    }
+  }
+  pi.on("session_start", resetCursor);
+  pi.on("session_tree", resetCursor);
+  pi.on("turn_start", reconcile);
+  pi.on("agent_end", reconcile);
+  pi.on("agent_settled", reconcile);
+  pi.on("session_compact", (_event, ctx) => {
+    // The event can refer to an older entry if two summaries are identical.
+    const leaf = ctx.sessionManager.getLeafId();
+    if (leaf === observedLeaf) return;
+    observedLeaf = leaf;
+    return exportAndNotify(ctx);
   });
 
   pi.registerCommand("transcript", {
-    description: "Export the complete active branch to readable Markdown and lossless JSONL",
-    handler: async (_args, ctx) => {
-      await exportAndNotify(ctx);
+    description: "Export private Markdown + lossless JSONL, or /transcript share for projected conversation text only",
+    handler: async (args, ctx) => {
+      const mode = args.trim();
+      if (mode && mode !== "share") {
+        notify(ctx, "Usage: /transcript (private archive) or /transcript share (review local text for secrets)", "error");
+        return;
+      }
+      await exportAndNotify(ctx, mode === "share");
     },
   });
 }

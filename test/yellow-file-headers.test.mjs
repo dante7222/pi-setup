@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import test from "node:test";
@@ -74,6 +76,42 @@ test("native edit and write headers remain yellow through partial, successful an
         }
       }
     }
+  }
+});
+
+test("native call and rebuilt result headers match Pi's normalized home-relative path", () => {
+  const resolve = resolver();
+  const theme = loadThemeFromPath(themePath, "truecolor");
+  const home = homedir();
+  for (const create of [createEditToolDefinition, createWriteToolDefinition]) {
+    const native = create(process.cwd());
+    const wrapped = resolve(native.name, () => native);
+    for (const [raw, shown] of [
+      [`${home}/x/../y`, `~${sep}y`], [`${home}/x/..`, "~"],
+      [`${home}/..hidden/file`, `~${sep}..hidden${sep}file`],
+      [`${home}-other/file`, `${home}-other/file`], [`${home}/../y`, `${home}/../y`],
+      ["~/x/../y", "~/x/../y"], ["x/../y", "x/../y"],
+    ]) {
+      const args = { file_path: raw, path: "ignored" };
+      const ctx = context(args);
+      const call = wrapped.renderCall(args, theme, ctx);
+      const check = () => assert.ok(call.render(200).join("").includes(theme.fg("warning", shown)), `${native.name}: ${raw}`);
+      check();
+      wrapped.renderResult({ content: [] }, { isPartial: false }, theme, { ...ctx, isError: true });
+      check();
+    }
+  }
+});
+
+test("paths outside home do not create spurious tilde accent matches", () => {
+  const theme = loadThemeFromPath(themePath, "truecolor");
+  for (const suffix of ["-other/file", "/../file"]) {
+    const args = { path: `${homedir()}${suffix}` };
+    const accent = `~${suffix}`;
+    const wrapped = resolver()("edit", () => ({
+      renderCall: (_args, theme) => new Text(theme.fg("accent", accent), 0, 0),
+    }));
+    assert.ok(wrapped.renderCall(args, theme, context(args)).render(200).join("").includes(theme.fg("accent", accent)));
   }
 });
 

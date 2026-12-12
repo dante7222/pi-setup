@@ -8,6 +8,7 @@ const SEND_PREVIEW_CHARS = 60;
  * the model), so renderers do not parse report text that may contain look-alike lines.
  */
 export interface ReportView {
+  /** Includes elapsed time and token usage, unlike the model-facing header. */
   header: string;
   state: "done" | "failed" | "cancelled";
   error?: string;
@@ -15,7 +16,7 @@ export interface ReportView {
   edited?: string;
   /** Edited files that concurrent subagents also edited, with their names. */
   overlap?: string;
-  /** The body exactly as the model received it (possibly truncated with a path). */
+  /** Individual preview, even when the model receives a condensed batch index. */
   body: string;
 }
 
@@ -28,7 +29,7 @@ export interface ReportDetails {
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 const oneLine = (value: string, max: number) => {
   const text = value.replace(/\s+/g, " ").trim();
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return text.length > max ? `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : text;
 };
 
 /** One line per tool call. Arguments may be partial or malformed while streaming. */
@@ -59,7 +60,7 @@ export function renderReports(details: ReportDetails, expanded: boolean, theme: 
     out.push(theme.fg(report.state === "failed" ? "error" : report.state === "cancelled" ? "warning" : "accent", report.header));
     if (report.error) out.push(theme.fg("error", `error: ${expanded ? report.error : oneLine(report.error, PREVIEW_CHARS)}`));
     if (report.edited) out.push(theme.fg("dim", `edited: ${expanded ? report.edited : oneLine(report.edited, PREVIEW_CHARS)}`));
-    if (report.overlap) out.push(theme.fg("warning", `overlap: ${report.overlap}`));
+    if (report.overlap) out.push(theme.fg("warning", `overlap: ${expanded ? report.overlap : oneLine(report.overlap, PREVIEW_CHARS)}`));
     if (expanded) { if (report.body) out.push(report.body); }
     else {
       const first = report.body.split("\n").find((line) => line.trim());

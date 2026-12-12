@@ -40,6 +40,9 @@ test("context uses the footer's thresholds and colours", () => {
   assert.ok(high.includes(theme.getFgAnsi("error")));
   const [, warn] = renderWidget([{ ...rows[0], contextTokens: 210_000 }], theme, 100);
   assert.ok(warn.includes(theme.getFgAnsi("warning")));
+  const [, nearLimit] = renderWidget([{ ...rows[0], contextWindow: 100_000, contextTokens: 74_000, compactionReserve: 20_000 }], theme, 100);
+  assert.ok(nearLimit.includes(theme.getFgAnsi("error")), "colour warns before auto-compaction");
+  assert.match(stripVTControlCharacters(nearLimit), /74%$/, "percentage still describes the full window");
 });
 
 test("every line fits the width and clipping never inserts a colour reset", () => {

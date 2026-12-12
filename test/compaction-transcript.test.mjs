@@ -222,7 +222,13 @@ test("commits matching content-addressed snapshots after successful compaction",
   const transcriptDirectory = path.join(temporaryDirectory, "transcripts");
   const legacyMarkdownPath = path.join(transcriptDirectory, "2026-session.md");
   await fs.promises.mkdir(transcriptDirectory, { mode: 0o777 });
-  await fs.promises.writeFile(legacyMarkdownPath, "legacy transcript", "utf8");
+  await fs.promises.writeFile(legacyMarkdownPath, renderTranscript({
+    entries,
+    title: "Legacy Transcript",
+    generatedAt: header.timestamp,
+    rawFileName: "2026-session.active-branch.jsonl",
+    sessionId: header.id,
+  }), "utf8");
   if (process.platform !== "win32") await fs.promises.chmod(transcriptDirectory, 0o777);
 
   const ctx = {
@@ -234,6 +240,7 @@ test("commits matching content-addressed snapshots after successful compaction",
     },
     sessionManager: {
       getBranch: () => entries,
+      getLeafId() { return this.getBranch().at(-1)?.id ?? null; },
       getHeader: () => header,
       getSessionFile: () => sessionFile,
       getSessionId: () => header.id,

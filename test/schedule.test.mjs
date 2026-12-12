@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import schedule from "../extensions/schedule/index.ts";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createAgentSession, createExtensionRuntime, DefaultResourceLoader, ExtensionRunner, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import schedule, { reconcileAgent } from "../extensions/schedule/index.ts";
 import { decide, LOOKBACK_MS, ON_TIME_MS, ONCE_CATCH_UP_MS } from "../extensions/schedule/dispatch.ts";
 import { plistIntact, renderPlist } from "../extensions/schedule/launchd.ts";
 import { interpretPrompt, parseInterpretation, promptWithout } from "../extensions/schedule/interpret.ts";
@@ -352,39 +355,76 @@ function realpath(path) {
 
 // Extension: command-only, session jobs, restore.
 function fakePi() {
-  const registered = { tools: [], commands: new Map(), handlers: {}, entries: [], sent: [] };
+  const registered = { tools: [], commands: new Map(), handlers: {}, entries: [], sent: [], tickets: [] };
   const pi = {
     registerTool(tool) { registered.tools.push(tool); },
     registerCommand(name, command) { registered.commands.set(name, command); },
     on(event, handler) { registered.handlers[event] = handler; },
     appendEntry(customType, data) { registered.entries.push({ type: "custom", customType, data: structuredClone(data) }); },
-    sendUserMessage(content, options) { registered.sent.push({ content, options }); },
+    getCommands() { return Array.from(registered.commands.keys(), (name) => ({ name, source: "extension" })); },
+    sendUserMessage(content, options) {
+      // Like Pi's prompt(): extension commands precede input hooks. Settlement
+      // can defer them, then invoke them outside the sender's async chain.
+      if (options?.expandPromptTemplates && content.startsWith("/schedule ")) {
+        const args = content.slice("/schedule ".length);
+        registered.tickets.push(args);
+        if (!registered.defer) void registered.commands.get("schedule").handler(args, registered.ctx);
+        return;
+      }
+      registered.sent.push({ content, options });
+      registered.handlers.input({ source: "extension", text: content });
+      // Like Pi: return void, even when acceptance happens asynchronously or not at all.
+      const accept = () => {
+        const prompt = registered.expand?.(content) ?? content;
+        registered.handlers.before_agent_start({ messageType: "user", prompt });
+        registered.handlers.message_end({ message: { role: "user", content: [{ type: "text", text: prompt }] } });
+      };
+      if (registered.preflight) registered.preflight.then(accept);
+      else if (!registered.reject) accept();
+    },
     getThinkingLevel() { return "high"; },
   };
   return { pi, registered };
 }
 
-function fakeCtx(registered, { idle = true } = {}) {
-  const state = { idle, notes: [] };
+function fakeCtx(registered, { idle = true, hasUI = true, sessionId = "root", sessionFile = "/work/root.jsonl", parentSession } = {}) {
+  const state = { idle, queued: false, notes: [], confirmations: [], confirmed: true };
   return {
     state,
-    cwd: "/work", hasUI: false, mode: "print",
+    cwd: "/work", hasUI, mode: hasUI ? "rpc" : "print",
     model: { provider: "p", id: "m" },
     isIdle: () => state.idle,
-    hasPendingMessages: () => false,
-    sessionManager: { getEntries: () => registered.entries },
-    ui: { notify: (text, type) => state.notes.push({ text, type }), setStatus() {} },
+    hasPendingMessages: () => state.queued,
+    sessionManager: {
+      getEntries: () => registered.entries,
+      getSessionId: () => sessionId,
+      getSessionFile: () => sessionFile,
+      getHeader: () => ({ id: sessionId, parentSession }),
+    },
+    ui: {
+      notify: (text, type) => state.notes.push({ text, type }),
+      setStatus() {},
+      async confirm(title, body) {
+        state.confirmations.push({ title, body });
+        return state.confirmed;
+      },
+    },
   };
 }
 
-function loadExtension(t, dir = tempDir()) {
-  process.env.PI_SCHEDULE_DIR = dir;
-  process.env.PI_SCHEDULE_LAUNCHD = "0";
-  t.after(() => { delete process.env.PI_SCHEDULE_DIR; delete process.env.PI_SCHEDULE_LAUNCHD; });
+function loadExtension(t, dir = tempDir(), options = {}) {
+  const original = process.env;
+  process.env = { ...original, PI_SCHEDULE_DIR: dir, PI_SCHEDULE_LAUNCHD: "0" };
   const { pi, registered } = fakePi();
-  schedule(pi);
-  const ctx = fakeCtx(registered);
-  registered.handlers.session_start({ type: "session_start", reason: "startup" }, ctx);
+  const ctx = fakeCtx(registered, options);
+  registered.ctx = ctx;
+  if (options.entries) registered.entries.push(...structuredClone(options.entries));
+  if (options.sessionManager) {
+    ctx.sessionManager = options.sessionManager;
+    pi.appendEntry = (type, data) => options.sessionManager.appendCustomEntry(type, data);
+  }
+  try { schedule(pi); } finally { process.env = original; }
+  registered.handlers.session_start({ type: "session_start", reason: options.reason ?? "startup" }, ctx);
   const command = (args) => registered.commands.get("schedule").handler(args, ctx);
   t.after(() => registered.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" }));
   return { pi, registered, ctx, command, dir };
@@ -394,8 +434,8 @@ test("registers only a command: no tool, nothing in the model context", (t) => {
   const { registered } = loadExtension(t);
   assert.equal(registered.tools.length, 0);
   assert.deepEqual([...registered.commands.keys()], ["schedule"]);
-  // No context or prompt hooks either: only lifecycle events.
-  assert.deepEqual(Object.keys(registered.handlers).sort(), ["session_shutdown", "session_start"]);
+  // Only lifecycle observation: no model context, tools or prompt injection.
+  assert.deepEqual(Object.keys(registered.handlers).sort(), ["before_agent_start", "input", "message_end", "session_shutdown", "session_start", "ui_prompt_end", "ui_prompt_start"]);
 });
 
 test("does nothing inside a scheduled run", () => {
@@ -417,7 +457,7 @@ test("session jobs fire only while idle, once per due slot, and one-shots are re
   ctx.state.idle = true;
   t.mock.timers.tick(15_000);
   assert.deepEqual(registered.sent.map((s) => s.content), ["check CI"]);
-  assert.deepEqual(registered.sent[0].options, { deliverAs: "followUp", expandPromptTemplates: true });
+  assert.deepEqual(registered.sent[0].options, { expandPromptTemplates: true }, "a race with another run must reject instead of queueing");
   assert.deepEqual(registered.entries.at(-1).data.jobs.map((job) => job.prompt), ["status"], "one-shot removed");
   // Asleep for 35 minutes (the clock jumps, no timer runs meanwhile): the recurring job fires
   // once on wake, then waits for its next slot instead of catching up the other two.
@@ -428,6 +468,339 @@ test("session jobs fire only while idle, once per due slot, and one-shots are re
   assert.equal(registered.sent.length, 2);
   t.mock.timers.tick(10 * MIN);
   assert.equal(registered.sent.length, 3, "next slot fires on time");
+});
+
+test("session runs respect queues, user preflight and dialog continuations even while Pi reports idle", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, ctx, command } = loadExtension(t);
+  await command("in 1m wait for idle");
+  const [{ id }] = registered.entries.at(-1).data.jobs;
+  const blocked = async () => {
+    await command(`run ${id}`);
+    assert.match(ctx.state.notes.at(-1).text, /idle session/);
+    t.mock.timers.tick(15_000);
+    assert.equal(registered.sent.length, 0);
+  };
+  ctx.state.idle = false;
+  t.mock.timers.tick(MIN);
+  await blocked();
+  ctx.state.idle = true;
+  ctx.state.queued = true;
+  await blocked();
+  ctx.state.queued = false;
+  registered.handlers.ui_prompt_start({});
+  await blocked();
+  registered.handlers.ui_prompt_end({});
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 0, "let dialog continuation run first");
+  registered.handlers.input({ source: "interactive", text: "other" });
+  await nextTurn();
+  await blocked();
+  registered.handlers.before_agent_start({ messageType: "custom" });
+  await blocked();
+  registered.handlers.before_agent_start({ messageType: "user", prompt: "other" });
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 1);
+});
+
+test("long dialogs renew active input preflight even after the closing turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, ctx, command } = loadExtension(t);
+  await command("in 1m due");
+  const [{ id }] = registered.entries.at(-1).data.jobs;
+  registered.handlers.input({ source: "interactive", text: "pending" });
+  registered.handlers.ui_prompt_start({ kind: "confirm" });
+  t.mock.timers.tick(2 * MIN);
+  registered.handlers.ui_prompt_end({ kind: "confirm" });
+  await nextTurn();
+  t.mock.timers.tick(45_000);
+  await command(`run ${id}`);
+  assert.match(ctx.state.notes.at(-1).text, /idle session/);
+  assert.equal(registered.tickets.length, 0);
+  registered.handlers.before_agent_start({ messageType: "user", prompt: "pending" });
+  await command(`run ${id}`);
+  assert.equal(registered.sent.length, 1);
+});
+
+test("Pi can emit a dialog end before a slow earlier start hook finishes; the late start must not block jobs", async (t) => {
+  const { registered, command, ctx } = loadExtension(t);
+  await command("in 1h run me");
+  const [{ id }] = registered.entries.at(-1).data.jobs;
+  const gate = Promise.withResolvers();
+  const seen = [];
+  const observe = (event) => {
+    seen.push(event.type);
+    registered.handlers[event.type](event);
+  };
+  const runner = new ExtensionRunner([
+    { handlers: new Map([["ui_prompt_start", [() => gate.promise]]]) },
+    { handlers: new Map([["ui_prompt_start", [observe]], ["ui_prompt_end", [observe]]]) },
+  ], createExtensionRuntime(), ctx.cwd, ctx.sessionManager, ctx.modelRegistry);
+  runner.setUIContext(ctx.ui, "rpc");
+  await runner.getUIContext().confirm("quick", "");
+  await nextTurn();
+  assert.deepEqual(seen, ["ui_prompt_end"]);
+  gate.resolve();
+  await nextTurn();
+  assert.deepEqual(seen, ["ui_prompt_end", "ui_prompt_start"]);
+  await command(`run ${id}`);
+  assert.deepEqual(registered.sent.map(({ content }) => content), ["run me"]);
+});
+
+test("reversed dialog events renew only active inputs and defer dispatch through the last hook", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, command } = loadExtension(t);
+  const { input, ui_prompt_start: open, ui_prompt_end: close, before_agent_start: start } = registered.handlers;
+  const event = { kind: "confirm", title: "Quick decision" };
+  input({ source: "interactive", text: "handled" });
+  t.mock.timers.tick(2 * MIN);
+  await command("in 30s due");
+  close(event);
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  open(event);
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.tickets.length, 0, "let the last hook return first");
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 1, "do not revive an expired input");
+
+  await command("in 1m next task");
+  input({ source: "interactive", text: "pending" });
+  close(event);
+  await nextTurn();
+  t.mock.timers.tick(2 * MIN);
+  open(event);
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 1, "renew from the last hook");
+  start({ messageType: "user", prompt: "pending" });
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 2);
+});
+
+test("Run now waits for asynchronous menu ends, not unrelated dialogs", async (t) => {
+  const { command, registered, ctx } = loadExtension(t);
+  await command("in 1h run me");
+  const ended = [];
+  ctx.ui.select = async (title, items) => {
+    const event = { kind: "select", title };
+    registered.handlers.ui_prompt_start(event);
+    // Both selections resolve before earlier extensions finish their end hooks.
+    void nextTurn().then(nextTurn).then(() => {
+      ended.push(title);
+      registered.handlers.ui_prompt_end(event);
+    });
+    return items[0];
+  };
+  await command("");
+  assert.equal(ended.length, 2);
+  assert.deepEqual(registered.sent.map(({ content }) => content), ["run me"]);
+  await command("in 1h wait");
+  registered.handlers.ui_prompt_start({ kind: "confirm", title: "Other extension" });
+  let done = false;
+  const blocked = command("").then(() => { done = true; });
+  await nextTurn();
+  assert.equal(done, true, "do not wait on someone else's dialog");
+  await blocked;
+  assert.match(ctx.state.notes.at(-1).text, /idle session/);
+  assert.equal(registered.sent.length, 1);
+  await nextTurn();
+  registered.handlers.ui_prompt_end({ kind: "confirm", title: "Other extension" });
+});
+
+test("Pi defers a tick in a later settlement hook and accepts the prompt despite a streaming follow-up", { timeout: 5000 }, async (t) => {
+  const cwd = tempDir();
+  const provider = fauxProvider({ provider: "schedule-test", models: [{ id: "local" }] });
+  provider.setResponses(["seed response", "schedule response", "follow-up response"].map((text) => fauxAssistantMessage(text)));
+  const modelRuntime = await ModelRuntime.create({ authPath: join(cwd, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
+  modelRuntime.registerNativeProvider(provider.provider);
+  await modelRuntime.setRuntimeApiKey("schedule-test", "mock");
+  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, cacheWarming: "off" });
+  const sessionManager = SessionManager.inMemory(cwd);
+  const jobs = () => sessionManager.getEntries().findLast((entry) => entry.customType === "schedule-jobs").data.jobs;
+  const done = Promise.withResolvers();
+  const inputs = [];
+  let settled = 0;
+  let duringHook;
+  const laterExtension = (pi) => {
+    pi.on("agent_settled", async () => {
+      if (++settled === 2) { done.resolve(); return; }
+      await nextTurn(); // Already past any setImmediate scheduled by earlier hooks.
+      t.mock.timers.tick(MIN);
+      await nextTurn();
+      duringHook = jobs()[0]?.delivery;
+    });
+    pi.on("before_agent_start", (event) => {
+      if (event.prompt === "due") pi.sendUserMessage("more", { deliverAs: "followUp" });
+    });
+    pi.on("input", (event) => { inputs.push([event.text, event.streamingBehavior]); });
+  };
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true,
+    extensionFactories: [schedule, laterExtension],
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({ cwd, agentDir: cwd, settingsManager, sessionManager, resourceLoader, modelRuntime, model: provider.getModel(), tools: [] });
+  t.after(() => session.dispose());
+  await session.bindExtensions({});
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  await session.prompt("/schedule in 1m due");
+  await session.prompt("seed");
+  await done.promise;
+  assert.equal(duringHook, "dispatching");
+  assert.deepEqual(inputs, [["seed", undefined], ["due", undefined], ["more", "followUp"]]);
+  assert.deepEqual(jobs(), []);
+});
+
+test("deferred tickets recheck idle and expire safely without replaying stale commands", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, command, ctx } = loadExtension(t);
+  registered.defer = true;
+  t.mock.timers.tick(2 * MIN);
+  assert.deepEqual(registered.tickets, [], "no settlement work without jobs");
+  await command("in 1m due");
+  t.mock.timers.tick(MIN);
+  registered.handlers.input({ source: "extension", text: "due" });
+  registered.handlers.before_agent_start({ messageType: "user", prompt: "due" });
+  registered.handlers.message_end({ message: { role: "user", content: "due" } });
+  assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "dispatching");
+  ctx.state.queued = true;
+  await command(registered.tickets[0]);
+  assert.equal(registered.entries.at(-1).data.jobs[0].delivery, undefined);
+  ctx.state.queued = false;
+  t.mock.timers.tick(15_000);
+  t.mock.timers.tick(MIN);
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.tickets.length, 3);
+  for (const ticket of registered.tickets.slice(0, 2)) await command(ticket);
+  assert.deepEqual(registered.sent, []);
+  await command(registered.tickets[2]);
+  await command(registered.tickets[2]);
+  assert.equal(registered.sent.length, 1);
+  assert.deepEqual(registered.entries.at(-1).data.jobs, []);
+});
+
+test("dispatch waits for its own expanded user message, not unrelated identical input", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, command, ctx } = loadExtension(t);
+  const gate = Promise.withResolvers();
+  registered.preflight = gate.promise;
+  registered.expand = (text) => `expanded ${text}`;
+  await command("in 1m /skill:test go");
+  await command("in 1m /review diff");
+  t.mock.timers.tick(MIN);
+  const [{ id, delivery }] = registered.entries.at(-1).data.jobs;
+  assert.equal(delivery, "dispatching");
+  await command("list");
+  assert.match(ctx.state.notes.at(-1).text, /dispatching/);
+  await command(`run ${id}`);
+  const prompt = "expanded /skill:test go";
+  registered.handlers.input({ source: "interactive", text: prompt });
+  registered.handlers.before_agent_start({ messageType: "user", prompt });
+  registered.handlers.message_end({ message: { role: "user", content: prompt } });
+  t.mock.timers.tick(15_000);
+  assert.equal(registered.sent.length, 1, "no second dispatch while awaiting acceptance");
+  assert.equal(registered.entries.at(-1).data.jobs.length, 2);
+  gate.resolve();
+  await gate.promise;
+  assert.equal(registered.entries.at(-1).data.jobs.length, 1);
+  registered.preflight = undefined;
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(registered.sent.map(({ content }) => content), ["/skill:test go", "/review diff"]);
+  assert.ok(registered.sent.every(({ options }) => options.expandPromptTemplates && !options.deliverAs));
+  assert.deepEqual(registered.entries.at(-1).data.jobs, []);
+});
+
+test("silent rejection remains visible without automatic replay; explicit retry consumes only on acceptance", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, command, ctx } = loadExtension(t);
+  registered.reject = true;
+  await command("in 1m try once");
+  const [{ id }] = registered.entries.at(-1).data.jobs;
+  t.mock.timers.tick(MIN);
+  assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "dispatching");
+  t.mock.timers.tick(2 * MIN);
+  await command("list");
+  assert.match(ctx.state.notes.at(-1).text, new RegExp(`uncertain.*run ${id}`));
+  await command(`resume ${id}`);
+  t.mock.timers.tick(10 * MIN);
+  assert.equal(registered.sent.length, 1);
+  assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "uncertain");
+  registered.reject = false;
+  await command(`run ${id}`);
+  assert.equal(registered.sent.length, 2);
+  assert.deepEqual(registered.entries.at(-1).data.jobs, []);
+});
+
+test("a delayed acceptance resolves uncertainty unless a newer attempt superseded it", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { registered, command } = loadExtension(t);
+  for (const retry of [false, true]) {
+    const gate = Promise.withResolvers();
+    registered.preflight = gate.promise;
+    await command("in 1m delayed");
+    const [{ id }] = registered.entries.at(-1).data.jobs;
+    await command(`run ${id}`);
+    t.mock.timers.tick(MIN);
+    assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "uncertain");
+    const newer = Promise.withResolvers();
+    if (retry) {
+      registered.preflight = newer.promise;
+      await command(`run ${id}`);
+    }
+    gate.resolve();
+    await gate.promise;
+    if (retry) {
+      assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "dispatching", "late receipt did not consume newer attempt");
+      newer.resolve();
+      await newer.promise;
+    }
+    assert.deepEqual(registered.entries.at(-1).data.jobs, []);
+  }
+});
+
+test("manual failures and interrupted handoffs survive reload past the restore grace period", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const first = loadExtension(t);
+  await first.command("in 1m manual");
+  const [{ id }] = first.registered.entries.at(-1).data.jobs;
+  const send = first.pi.sendUserMessage;
+  first.pi.sendUserMessage = () => {
+    assert.equal(first.registered.entries.at(-1).data.jobs[0].delivery, "dispatching", "stored before send");
+    throw new Error("manual failure");
+  };
+  await first.command(`run ${id}`);
+  assert.equal(first.ctx.state.notes.at(-1).type, "error");
+  assert.equal(first.registered.entries.at(-1).data.jobs[0].delivery, "failed");
+  first.pi.sendUserMessage = send;
+  t.mock.timers.tick(2 * MIN);
+  assert.equal(first.registered.sent.length, 0);
+  first.registered.reject = true;
+  await first.command(`run ${id}`);
+  first.registered.handlers.session_shutdown({ reason: "reload" });
+  t.mock.timers.tick(10 * MIN);
+  const resumed = loadExtension(t, first.dir, { entries: first.registered.entries, reason: "reload" });
+  t.mock.timers.tick(10 * MIN);
+  assert.equal(resumed.registered.entries.at(-1).data.jobs[0].delivery, "uncertain");
+  assert.equal(resumed.registered.sent.length, 0);
+  await resumed.command(`run ${id}`);
+  assert.deepEqual(resumed.registered.entries.at(-1).data.jobs, []);
+});
+
+test("extension slash commands are rejected at creation and rechecked at dispatch", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
+  const { pi, registered, command, ctx, dir } = loadExtension(t);
+  await command("in 1m /schedule list");
+  assert.match(ctx.state.notes.at(-1).text, /extension command/);
+  await command("bg in 1m /schedule list");
+  assert.deepEqual(readJobs(dir), []);
+  assert.deepEqual(registered.entries, []);
+  await command("in 1m /review:2 diff");
+  pi.registerCommand("review:2", {});
+  t.mock.timers.tick(MIN);
+  assert.equal(registered.sent.length, 0);
+  assert.equal(registered.entries.at(-1).data.jobs[0].delivery, "failed");
 });
 
 test("session jobs survive reload; one-shots that passed while closed are dropped", async (t) => {
@@ -480,8 +853,48 @@ test("bg jobs go to the store with cwd, pinned model and options; rm and pause u
   assert.equal(ctx.state.notes.at(-1).type, "error");
 });
 
+test("direct unbounded schedules require confirmation with no end date and upcoming slots", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: NOW });
+  const { registered, ctx, command, dir } = loadExtension(t);
+  ctx.state.confirmed = false;
+  await command("every 5m poll");
+  await command("bg daily 11:00 report");
+  assert.deepEqual(registered.entries, []);
+  assert.deepEqual(readJobs(dir), []);
+  assert.equal(ctx.state.confirmations.length, 2);
+  assert.match(ctx.state.confirmations[0].body, /no end date\)\nNext runs: .*10:05, .*10:10, .*10:15\nPrompt: poll/);
+  assert.match(ctx.state.confirmations[1].title, /background/);
+  assert.match(ctx.state.confirmations[1].body, /no end date\)\nNext runs: .*11:00, .*11:00, .*11:00/);
+  ctx.state.confirmed = true;
+  await command("every 5m poll");
+  assert.match(ctx.state.notes.at(-1).text, /no end date/);
+  await command("bg daily 11:00 report");
+  assert.match(ctx.state.notes.at(-1).text, /no end date/);
+  assert.equal(ctx.state.confirmations.length, 4);
+  assert.equal(registered.entries.at(-1).data.jobs.length, 1);
+  assert.equal(readJobs(dir).length, 1);
+  await command("every 1m for 1h bounded");
+  await command("in 5m once");
+  assert.equal(ctx.state.confirmations.length, 4, "direct finite jobs require no confirmation");
+});
+
+test("noninteractive creation rejects indefinite jobs but accepts direct finite schedules", async (t) => {
+  const { registered, ctx, command, dir } = loadExtension(t, tempDir(), { hasUI: false });
+  for (const text of ["every hour poll", "bg hourly poll"]) {
+    await command(text);
+    assert.match(ctx.state.notes.at(-1).text, /interactive confirmation.*for 1h/);
+  }
+  assert.deepEqual(registered.entries, []);
+  assert.deepEqual(readJobs(dir), []);
+  await command("every 5m for 1h poll");
+  await command("bg in 1h report");
+  assert.equal(registered.entries.at(-1).data.jobs.length, 1);
+  assert.equal(readJobs(dir).length, 1);
+  assert.equal(ctx.state.confirmations.length, 0);
+});
+
 test("unknown timing asks the model once, outside the session, and saves only after confirmation", async (t) => {
-  const { registered, ctx, command } = loadExtension(t);
+  const { registered, ctx, command } = loadExtension(t, tempDir(), { hasUI: false });
   // Without a UI there is no confirmation, so no model call either.
   await command("at 5pm every other day water the plants");
   assert.match(ctx.state.notes.at(-1).text, /Could not read the whole timing/);
@@ -508,7 +921,9 @@ test("unknown timing asks the model once, outside the session, and saves only af
   answer = true;
   await command("at 5pm every other day water the plants");
   assert.deepEqual(registered.entries.at(-1).data.jobs.map((job) => [job.prompt, job.schedule.expr]), [["water the plants", "0 17 */2 * *"]]);
-  assert.match(confirms[1], /cron 0 17 \*\/2 \* \*\nNext runs: \w{3} \d{4}-\d{2}-\d{2} 17:00, [\s\S]*Prompt: water the plants/);
+  assert.equal(confirms.length, 2, "exactly one confirmation per interpreted unbounded proposal");
+  assert.match(confirms[1], /cron 0 17 \*\/2 \* \* \(unbounded, no end date\)\nNext runs: \w{3} \d{4}-\d{2}-\d{2} 17:00, [\s\S]*Prompt: water the plants/);
+  assert.match(ctx.state.notes.at(-1).text, /unbounded/);
   assert.equal(registered.sent.length, 0, "nothing reaches the conversation");
   // One word ("lsit") or an empty bg command never costs a model call.
   await command("lsit");
@@ -529,6 +944,111 @@ test("a one-shot that passes while the confirmation is open is rejected, not sav
   await command("a minute from now-ish ping me");
   assert.match(ctx.state.notes.at(-1).text, /already passed/);
   assert.equal(registered.entries.length, 0);
+});
+
+test("model-confirmed relative times and anchors stay as shown, including while the dialog is open", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: NOW });
+  const { registered, ctx, command, dir } = loadExtension(t);
+  let timing = "in 1m";
+  ctx.hasUI = true;
+  ctx.modelRegistry = { streamSimple: () => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ timing, words: "soon-ish" }) }] }) }) };
+  ctx.ui.confirm = async () => { t.mock.timers.setTime(Date.now() + 30_000); return true; };
+  await command("soon-ish ping");
+  assert.equal(registered.entries.at(-1).data.jobs[0].schedule.at, NOW + MIN);
+  timing = "every 5m for 1h";
+  const anchor = Date.now();
+  await command("bg soon-ish poll");
+  assert.deepEqual(readJobs(dir)[0].schedule, { kind: "every", ms: 5 * MIN, anchor, until: anchor + 60 * MIN });
+  timing = "in 1m";
+  ctx.ui.confirm = async () => { t.mock.timers.setTime(Date.now() + MIN); return true; };
+  await command("soon-ish expired");
+  assert.match(ctx.state.notes.at(-1).text, /already passed/);
+  assert.equal(registered.entries.at(-1).data.jobs.length, 1);
+});
+
+test("bounded sessions retire on the last accepted slot or restore after expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: NOW });
+  const { registered, ctx, command, dir } = loadExtension(t);
+  await command("every 1m for 2m health check");
+  assert.match(ctx.state.notes.at(-1).text, /until 2026-11-01 10:02/);
+  assert.doesNotMatch(ctx.state.notes.at(-1).text, /unbounded/);
+  t.mock.timers.tick(MIN);
+  const entries = structuredClone(registered.entries);
+  assert.equal(entries.at(-1).data.jobs.length, 1);
+  t.mock.timers.tick(MIN);
+  assert.deepEqual(registered.entries.at(-1).data.jobs, []);
+  const restored = loadExtension(t, dir, { entries, reason: "resume" });
+  t.mock.timers.tick(5 * MIN);
+  assert.equal(registered.sent.length, 2);
+  assert.equal(restored.registered.sent.length, 0);
+  assert.deepEqual(restored.registered.entries.at(-1).data.jobs, []);
+});
+
+test("list locks an existing store and shows reconciled orphan status on its first read", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const { dir, command, ctx } = loadExtension(t, join(tempDir(), "store"));
+  await command("list");
+  assert.equal(existsSync(dir), false, "do not create a store on read");
+  mkdirSync(dir);
+  await command("list");
+  assert.ok(existsSync(join(dir, ".store-lock.sqlite")));
+  await command("bg in 1m report");
+  const [{ id, schedule: { at } }] = readJobs(dir);
+  claimJob(dir, id, { pid: process.pid, sessionId: "orphan", slot: at, startedAt: at }, MIN);
+  t.mock.timers.setTime(at + 60 * MIN);
+  await command("list");
+  assert.match(ctx.state.notes.at(-1).text, /\(done, last error /);
+  assert.equal(readLastRunAt(dir, id), at);
+  assert.deepEqual(readRuns(dir, id).map((run) => run.sessionId), ["orphan"]);
+});
+
+test("bounded bg jobs wait for the final scheduled record, not manual runs or reservations", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const { dir, command, ctx } = loadExtension(t);
+  await command('bg cron "* * * * *" for 2m report');
+  const [{ id, schedule: { until } }] = readJobs(dir);
+  assert.equal(until, NOW + 2 * MIN);
+  t.mock.timers.setTime(until + MIN);
+  appendRun(dir, { id, status: "ok", startedAt: until, endedAt: until });
+  await command("list");
+  assert.match(ctx.state.notes.at(-1).text, /until .*\(due,/);
+  mkdirSync(join(dir, "state"));
+  writeFileSync(join(dir, "state", `${id}.json`), JSON.stringify({ lastRunAt: until }));
+  await command("bg in 5m next");
+  assert.equal(readJobs(dir).length, 2);
+  appendRun(dir, { id, slot: until, status: "skipped", startedAt: Date.now(), endedAt: Date.now() });
+  appendRun(dir, { id, slot: until - MIN, status: "ok", startedAt: until - MIN, endedAt: Date.now() });
+  await command("list");
+  assert.match(ctx.state.notes.at(-1).text, /until .*\(done,/);
+  await command("bg in 5m another");
+  assert.deepEqual(readJobs(dir).map((job) => job.prompt), ["next", "another"]);
+  assert.deepEqual(readRuns(dir, id), []);
+});
+
+test("launchd reconciliation notices concurrent adds during removal and final completion during install", async (t) => {
+  const { dir, command } = loadExtension(t);
+  const applied = [];
+  await reconcileAgent(dir, async (active) => {
+    applied.push(active);
+    if (!active) await command("bg every 1m for 2m poll");
+  });
+  assert.deepEqual(applied, [false, true], "repair a stale bootout");
+  const [job] = readJobs(dir);
+  applied.length = 0;
+  await reconcileAgent(dir, async (active) => {
+    applied.push(active);
+    if (active) appendRun(dir, { id: job.id, status: "ok", slot: job.schedule.until, startedAt: job.schedule.until, endedAt: job.schedule.until });
+  });
+  assert.deepEqual(applied, [true, false], "clean up an exhausted store");
+});
+
+test("background timeout rejects values beyond Node's signed 32-bit millisecond limit", async (t) => {
+  const { dir, command, ctx } = loadExtension(t);
+  await command("bg --timeout 2147484s in 5m too long");
+  assert.match(ctx.state.notes.at(-1).text, /Invalid --timeout/);
+  assert.deepEqual(readJobs(dir), []);
+  await command("bg --timeout 2147483s in 5m ok");
+  assert.equal(readJobs(dir)[0].timeoutSec, 2147483);
 });
 
 test("finished bg one-shots are pruned with their state and run files on the next change", async (t) => {
@@ -581,6 +1101,83 @@ test("a fork does not inherit session jobs, so nothing fires twice", async (t) =
   registered.handlers.session_shutdown({ type: "session_shutdown", reason: "quit" });
 });
 
+test("real SessionManager.forkFrom starts empty; child-owned jobs survive reopening the child", async (t) => {
+  const dir = tempDir();
+  const parent = SessionManager.create(dir, dir);
+  parent.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
+  const source = loadExtension(t, dir, { sessionManager: parent });
+  await source.command("every 1h parent only");
+  const snapshot = parent.getEntries().at(-1).data;
+  assert.equal(snapshot.ownerSessionId, parent.getSessionId());
+  assert.equal(snapshot.ownerSessionFile, realpathSync.native(parent.getSessionFile()));
+  const child = SessionManager.forkFrom(parent.getSessionFile(), dir, dir);
+  const fork = loadExtension(t, dir, { sessionManager: child });
+  assert.deepEqual(child.getEntries().at(-1).data.jobs, []);
+  await fork.command("every 2h child only");
+  fork.registered.handlers.session_shutdown({ reason: "quit" });
+  const reopened = loadExtension(t, dir, { sessionManager: SessionManager.open(child.getSessionFile()), reason: "resume" });
+  await reopened.command("list");
+  assert.match(reopened.ctx.state.notes.at(-1).text, /child only/);
+  assert.doesNotMatch(reopened.ctx.state.notes.at(-1).text, /parent only/);
+  assert.deepEqual(parent.getEntries().at(-1).data, snapshot);
+});
+
+test("session ownership canonicalizes missing descendants, old alias snapshots and file symlinks", async (t) => {
+  const dir = tempDir();
+  const via = join(dir, "alias");
+  symlinkSync(dir, via, "dir");
+  const sessionFile = join(via, "not-created", "session.jsonl");
+  const canonical = join(realpathSync.native(dir), "not-created", "session.jsonl");
+  const source = loadExtension(t, dir, { sessionFile });
+  await source.command("in 1h original");
+  const entries = source.registered.entries;
+  assert.equal(entries.at(-1).data.ownerSessionFile, canonical);
+  mkdirSync(join(dir, "not-created"));
+  writeFileSync(canonical, "");
+  const link = join(dir, "link.jsonl");
+  symlinkSync(canonical, link);
+  const old = structuredClone(entries);
+  old.at(-1).data.ownerSessionFile = sessionFile;
+  for (const path of [canonical, sessionFile, link]) {
+    const opened = loadExtension(t, dir, { sessionFile: path, entries: old, reason: "resume" });
+    await opened.command("list");
+    assert.match(opened.ctx.state.notes.at(-1).text, /original/);
+    assert.equal(opened.registered.entries.at(-1).data.ownerSessionFile, canonical);
+  }
+  const copy = join(dir, "copy.jsonl");
+  writeFileSync(copy, "");
+  assert.deepEqual(loadExtension(t, dir, { sessionFile: copy, entries }).registered.entries.at(-1).data.jobs, []);
+});
+
+test("an inaccessible owner path on an imported session cannot abort startup or restore foreign jobs", async (t) => {
+  const dir = tempDir();
+  const { command, registered } = loadExtension(t, dir);
+  await command("in 1h original");
+  const entries = registered.entries;
+  const blocked = join(dir, "not-a-directory");
+  writeFileSync(blocked, "");
+  entries.at(-1).data.ownerSessionFile = join(blocked, "old.jsonl");
+  const copy = loadExtension(t, dir, { entries, sessionFile: join(dir, "import.jsonl") });
+  assert.deepEqual(copy.registered.entries.at(-1).data.jobs, []);
+  assert.match(copy.ctx.state.notes.at(-1).text, /original session/);
+});
+
+test("a copied snapshot needs both owner fields; legacy snapshots migrate only on known roots", async (t) => {
+  const { command, registered, dir } = loadExtension(t);
+  await command("every 1h original");
+  const entries = registered.entries;
+  for (const change of [{ sessionFile: "/copy.jsonl" }, { sessionId: "changed" }]) {
+    const copy = loadExtension(t, dir, { entries, ...change });
+    assert.deepEqual(copy.registered.entries.at(-1).data.jobs, []);
+  }
+  const legacy = [{ ...entries[0], data: { jobs: entries[0].data.jobs } }];
+  const child = loadExtension(t, dir, { entries: legacy, parentSession: "/parent.jsonl" });
+  assert.deepEqual(child.registered.entries.at(-1).data.jobs, []);
+  const root = loadExtension(t, dir, { entries: legacy });
+  assert.equal(root.registered.entries.at(-1).data.ownerSessionId, "root");
+  assert.equal(root.registered.entries.at(-1).data.jobs[0].prompt, "original");
+});
+
 test("session timer: earliest due job first, and an error never escapes the timer", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: NOW });
   const { registered, ctx, command } = loadExtension(t);
@@ -598,6 +1195,7 @@ test("session timer: earliest due job first, and an error never escapes the time
   t.mock.timers.tick(2 * MIN);
   assert.equal(failing.ctx.state.notes.at(-1).text, "Schedule: send failed");
   assert.equal(failing.ctx.state.notes.at(-1).type, "error");
+  assert.equal(failing.registered.entries.at(-1).data.jobs[0].delivery, "failed");
 });
 
 test("is included in the package manifest with cron-parser as a runtime dependency", async () => {

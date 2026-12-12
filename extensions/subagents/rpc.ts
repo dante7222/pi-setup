@@ -14,6 +14,7 @@ export class RpcTimeoutError extends Error {}
 
 const STDERR_LIMIT = 4096;
 const CLOSE_GRACE_MS = 5000;
+const STARTUP_DIALOG_MS = 2000;
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
 // Every live worker process, across extension reloads. A single process-exit hook
@@ -46,8 +47,10 @@ export function piInvocation(): Invocation {
  */
 export class RpcProcess {
   private readonly child: ChildProcessWithoutNullStreams;
-  private readonly pending = new Map<string, { resolve: (data: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly pending = new Map<string, { resolve: (data: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout | undefined }>();
   private sequence = 0;
+  private inputState: "starting" | "ready" | "failed" = "starting";
+  private startupDialogError: string | undefined;
   private stderr = "";
   private exitInfo: ExitInfo | undefined;
   private closing: Promise<void> | undefined;
@@ -64,18 +67,30 @@ export class RpcProcess {
     const live = liveProcesses();
     live.add(this);
     this.exited = new Promise((resolve) => {
+      let drainTimer: NodeJS.Timeout | undefined;
       const finish = (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.exitInfo) return;
+        clearTimeout(drainTimer);
+        // A startup dialog without a timeout may also leave Pi with no live handles.
+        if (this.startupDialogError) this.appendStderr(`\n${this.startupDialogError}`);
         // Set before rejecting, so rejection handlers already observe !alive.
         this.exitInfo = { code, signal, stderr: this.stderr };
-        for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(new Error(`Worker exited (${signal ?? code}).`)); }
+        const message = this.startupDialogError ?? `Worker exited (${signal ?? code}).`;
+        for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(new Error(message)); }
         this.pending.clear();
         resolve(this.exitInfo);
       };
       // 'exit' can precede the last stdout/stderr data. Prefer 'close', but bound
       // the wait: a detached descendant may hold the pipes open indefinitely.
-      this.child.once("close", (code, signal) => finish(code, signal));
-      this.child.once("exit", (code, signal) => { setTimeout(() => finish(code, signal), 500).unref(); });
+      this.child.once("close", finish);
+      this.child.once("exit", (code, signal) => {
+        drainTimer = setTimeout(() => {
+          // Resolving exited alone would leave the pipes keeping the parent alive.
+          this.child.stdout.destroy();
+          this.child.stderr.destroy();
+          finish(code, signal);
+        }, 500).unref();
+      });
       // 'error' also reports a failed kill; only a failed spawn (no pid) ends the process.
       // Kept for the process lifetime: an 'error' without a listener would crash the parent.
       this.child.on("error", (error) => { this.appendStderr(`${error.message}\n`); if (!this.child.pid) finish(null, null); });
@@ -83,22 +98,24 @@ export class RpcProcess {
     // Strict LF framing: readline would also split on U+2028/U+2029 inside JSON strings.
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
-    let buffer = "";
+    // Scan only new text; join a multi-chunk record once, at LF or EOF.
+    const parts: string[] = [];
+    const emitLine = (tail: string) => {
+      const line = parts.length ? parts.join("") + tail : tail;
+      parts.length = 0;
+      if (line.trim()) this.line(line.endsWith("\r") ? line.slice(0, -1) : line, onEvent);
+    };
     this.child.stdout.on("data", (chunk: Buffer) => {
-      buffer += stdoutDecoder.write(chunk);
+      const text = stdoutDecoder.write(chunk);
+      let start = 0;
       let newline: number;
-      while ((newline = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, "");
-        buffer = buffer.slice(newline + 1);
-        if (line.trim()) this.line(line, onEvent);
+      while ((newline = text.indexOf("\n", start)) >= 0) {
+        emitLine(text.slice(start, newline));
+        start = newline + 1;
       }
+      if (start < text.length) parts.push(text.slice(start));
     });
-    this.child.stdout.on("end", () => {
-      buffer += stdoutDecoder.end();
-      const tail = buffer.replace(/\r$/, "");
-      buffer = "";
-      if (tail.trim()) this.line(tail, onEvent);
-    });
+    this.child.stdout.on("end", () => emitLine(stdoutDecoder.end()));
     this.child.stderr.on("data", (chunk: Buffer) => this.appendStderr(stderrDecoder.write(chunk)));
     this.child.stderr.on("end", () => {
       const tail = stderrDecoder.end();
@@ -107,14 +124,35 @@ export class RpcProcess {
     this.child.stdin.on("error", () => {});
   }
 
+  /** A natural exit can still deliver buffered results until the pipes drain. An explicit close forbids new work. */
+  get acceptingResults(): boolean { return !this.closing && !this.exitInfo; }
+
   /** Takes requests: neither exited nor closing. A request to a closing process would wait out its timeout. */
-  get alive(): boolean { return !this.exitInfo && !this.closing && this.child.exitCode === null && this.child.signalCode === null; }
+  get alive(): boolean { return this.acceptingResults && this.child.exitCode === null && this.child.signalCode === null; }
 
   private appendStderr(text: string): void {
     this.stderr = (this.stderr + text).slice(-STDERR_LIMIT);
   }
 
+  private cancelDialog(id: string, method: string): void {
+    this.write({ type: "extension_ui_response", id, cancelled: true });
+    if (this.inputState !== "starting" || this.startupDialogError || !this.acceptingResults) return;
+    // Pi 1.10 awaits session_start before attaching stdin. A prompt may also be
+    // in a slow preflight, so probe stdin independently rather than timing it out.
+    this.startupDialogError = `Worker startup blocked by an extension ${method} dialog. Skip session_start dialogs in RPC mode (ctx.mode === "rpc").`;
+    void this.request({ type: "get_state" }, STARTUP_DIALOG_MS).catch(() => {
+      // Any correlated response, even an error, proves Pi is reading commands.
+      if (!this.startupDialogError || !this.alive) return;
+      // A timed dialog could expire during the usual EOF grace and let Pi process
+      // the buffered prompt. Stop it now and ignore any replies racing SIGTERM.
+      this.inputState = "failed";
+      this.terminate();
+      void this.close();
+    });
+  }
+
   private line(line: string, onEvent: (event: RpcEvent) => void): void {
+    if (this.inputState === "failed") return;
     let record: RpcEvent;
     try {
       record = JSON.parse(line) as RpcEvent;
@@ -123,15 +161,17 @@ export class RpcProcess {
     if (record.type === "response" && typeof record.id === "string") {
       const pending = this.pending.get(record.id);
       if (!pending) return;
+      this.inputState = "ready";
+      this.startupDialogError = undefined;
       this.pending.delete(record.id);
       clearTimeout(pending.timer);
       if (record.success === true) pending.resolve(record.data);
       else pending.reject(new Error(typeof record.error === "string" ? record.error : `${String(record.command)} failed.`));
       return;
     }
-    // Workers are headless: answer dialogs immediately so extensions never block a run.
+    // Workers are headless: cancel dialogs and ignore non-blocking notifications.
     if (record.type === "extension_ui_request") {
-      if (typeof record.id === "string" && DIALOG_METHODS.has(String(record.method))) this.write({ type: "extension_ui_response", id: record.id, cancelled: true });
+      if (typeof record.id === "string" && typeof record.method === "string" && DIALOG_METHODS.has(record.method)) this.cancelDialog(record.id, record.method);
       return;
     }
     onEvent(record);
@@ -141,12 +181,15 @@ export class RpcProcess {
     if (this.child.stdin.writable) this.child.stdin.write(`${JSON.stringify(value)}\n`);
   }
 
-  request<T = unknown>(command: Record<string, unknown> & { type: string }, timeoutMs = 30_000): Promise<T> {
+  /** null delegates the deadline to the caller; a closing child can still reply until exit. */
+  request<T = unknown>(command: Record<string, unknown> & { type: string }, timeoutMs: number | null = 30_000): Promise<T> {
     if (!this.alive || !this.child.stdin.writable) return Promise.reject(new Error("Worker process is not running."));
     const id = `r${++this.sequence}`;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcTimeoutError(`RPC ${command.type} timed out.`)); }, timeoutMs);
-      timer.unref();
+      const timer = timeoutMs === null ? undefined : setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RpcTimeoutError(`RPC ${command.type} timed out.`));
+      }, timeoutMs).unref();
       this.pending.set(id, { resolve: resolve as (data: unknown) => void, reject, timer });
       this.write({ ...command, id });
     });

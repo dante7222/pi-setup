@@ -8,22 +8,26 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
+  CURSOR_MARKER,
   type EditorTheme,
+  renderFakeCursor,
+  truncateToWidth,
   type TUI,
   type TuiMouseEvent,
   type TuiMouseEventResult,
+  visibleWidth,
 } from "@earendil-works/pi-tui";
 import {
   ansiColor,
   ansiForeground,
   RESET_BACKGROUND,
   RESET_FOREGROUND,
-  sessionAccent,
   usesExactTokyoNight,
 } from "./colors.ts";
 import type { StatusLineState } from "./state.ts";
 import { currentAgentTitle, renderTopBorder } from "./status-line.ts";
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const TOKYO_NIGHT_ULTRAVIOLET = "#bb9af7";
 const TOKYO_NIGHT_BACKGROUND = "#1a1b26";
 // pi-tui 1.3.0 editors emit these APC markers around the fake cursor cell; the
@@ -89,6 +93,8 @@ export class TokyoNightStatusEditor extends CustomEditor {
   #beforeRender: () => void;
   #bottomBorder: string | undefined;
   #removedBorderRow: number | undefined;
+  #measuredText = "";
+  #widestGrapheme = 1;
 
   constructor(
     tui: TUI,
@@ -129,22 +135,51 @@ export class TokyoNightStatusEditor extends CustomEditor {
     return border;
   }
 
+  #renderNative(width: number, minimum: number): string[] {
+    // Below even the native minimum, lay out safely and clip. Keep the IME
+    // marker in view if the cursor itself would land outside the terminal.
+    return super.render(Math.max(width, minimum)).map((line) => {
+      if (visibleWidth(line) <= width) return line;
+      const clipped = truncateToWidth(line, width, "", true);
+      if (!line.includes(CURSOR_MARKER) || clipped.includes(CURSOR_MARKER)) return clipped;
+      return truncateToWidth(line, width - 1, "", true) + CURSOR_MARKER + renderFakeCursor(" ");
+    });
+  }
+
   render(width: number): string[] {
     this.#removedBorderRow = undefined;
     this.#bottomBorder = undefined;
     this.#beforeRender();
-    const agentTitle = currentAgentTitle(this.#pi);
-    this.borderColor = agentTitle
-      ? (text: string) =>
-          sessionAccent(this.#ctx.ui.theme, agentTitle, text)
-      : (text: string) => this.#ctx.ui.theme.fg("border", text);
+    if (width <= 0) return [];
+    const { border } = currentAgentTitle(this.#pi, this.#ctx, this.#state);
+    this.borderColor = (text) => border(this.#ctx.ui.theme, text);
 
-    if (width < 8) return super.render(width);
+    // Pi copies editorPaddingX onto custom editors after construction. Its
+    // word wrapper recursively re-wraps a grapheme wider than the layout, so
+    // check the usable columns BEFORE calling super.render on a tiny editor.
+    const innerWidth = width - 6;
+    const reserved = Math.max(1, this.getPaddingX() * 2);
+    // A single cluster can occupy more than two columns (e.g. Indic
+    // consonants). Measure only changed, non-ASCII input, not every frame.
+    const text = this.getText();
+    if (text !== this.#measuredText) {
+      this.#measuredText = text;
+      this.#widestGrapheme = 1;
+      if (/[^\x00-\x7f]/.test(text)) {
+        for (const { segment } of GRAPHEMES.segment(text)) {
+          this.#widestGrapheme = Math.max(this.#widestGrapheme, visibleWidth(segment));
+        }
+      }
+    }
+    const minimum = reserved + this.#widestGrapheme;
+    if (innerWidth < minimum) return this.#renderNative(width, minimum);
 
-    const lines = super.render(width - 6);
+    const lines = super.render(innerWidth);
     if (lines.length === 0) return lines;
     const bottomBorderIndex = findBottomBorderIndex(lines, this.#bottomBorder);
-    if (bottomBorderIndex === -1) return super.render(width);
+    if (bottomBorderIndex === -1 || lines.some((line) => visibleWidth(line) > innerWidth)) {
+      return this.#renderNative(width, minimum);
+    }
     this.#removedBorderRow = bottomBorderIndex;
 
     const scrollIndicators: string[] = [];

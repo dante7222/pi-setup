@@ -1,4 +1,5 @@
-import * as os from "node:os";
+import { homedir } from "node:os";
+import { isAbsolute, relative, sep } from "node:path";
 import type {
   ExtensionAPI,
   Theme,
@@ -15,8 +16,14 @@ function headerPathTexts(args: unknown): Set<string> {
   const raw = record.file_path ?? record.path;
   if (typeof raw !== "string" || raw === "") return texts;
   texts.add(raw);
-  const home = os.homedir();
-  if (raw.startsWith(home)) texts.add(`~${raw.slice(home.length)}`);
+  const home = homedir();
+  if (home && isAbsolute(raw)) {
+    // Pi shortens absolute paths inside home after normalizing dot segments.
+    const child = relative(home, raw);
+    if (child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child)) {
+      texts.add(child ? `~${sep}${child}` : "~");
+    }
+  }
   return texts;
 }
 
@@ -26,7 +33,7 @@ function headerPathTexts(args: unknown): Set<string> {
  *
  * Object.create keeps the original theme as prototype, so Theme methods run with
  * the wrapper as `this` and internal `this.fg(...)` calls are recolored too.
- * Theme 1.3.0 stores state in ordinary fields (no `#private`), which the
+ * Theme 1.10.0 stores state in ordinary fields (no `#private`), which the
  * prototype chain resolves.
  */
 function withYellowHeader(theme: Theme, args: unknown): Theme {

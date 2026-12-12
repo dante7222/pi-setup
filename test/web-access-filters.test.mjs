@@ -38,7 +38,7 @@ async function fixture(t) {
     settingsPath, settings, notifications, selections, reloads: 0,
     command,
     ctx: {
-      cwd, hasUI: true, isProjectTrusted: () => false,
+      cwd, hasUI: true, isIdle: () => true, isProjectTrusted: () => false,
       reload: async () => { result.reloads++; },
       ui: {
         notify: (message, type) => notifications.push({ message, type }),

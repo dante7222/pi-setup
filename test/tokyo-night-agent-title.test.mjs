@@ -7,25 +7,15 @@ import {
   parseGeneratedAgentTitle,
 } from "../extensions/tokyo-night-footer/agent-title.ts";
 
-function messageEntry(id, role, content) {
-  return {
-    type: "message",
-    id,
-    parentId: null,
-    timestamp: "2026-08-09T00:00:00.000Z",
-    message: { role, content, timestamp: 0 },
-  };
-}
-
 test("normalizes explicit session names used by named agents and subagents", () => {
   assert.equal(normalizeAgentTitle(" Explore#a1b2c3d4 "), "Explore#a1b2c3d4");
 });
 
 test("extracts the submitted prompt without requiring an assistant response", () => {
-  const prompt = messageEntry("user", "user", [
+  const prompt = { role: "user", timestamp: 0, content: [
     { type: "text", text: "  Generate an AI footer title\n" },
     { type: "image", data: "ignored", mimeType: "image/png" },
-  ]);
+  ] };
 
   assert.equal(firstUserPrompt([prompt]), "Generate an AI footer title");
 });
@@ -67,6 +57,7 @@ test("starts title generation immediately with the active model", async () => {
     model,
     "The footer should immediately generate a concise title from this prompt.",
     new AbortController().signal,
+    () => {},
   );
 
   assert.equal(title, "Add AI-generated footer titles");

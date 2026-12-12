@@ -1,10 +1,11 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import {
-  type BeforeAgentStartEvent,
-  DEFAULT_COMPACTION_SETTINGS,
-  type ExtensionAPI,
-  type ExtensionContext,
+import type {
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionProjection,
 } from "@earendil-works/pi-coding-agent";
+import { compactionReserveTokens, contextLevel } from "../shared/context-level.ts";
 import {
   assistantMatchesModel,
   type ContextTokenEstimate,
@@ -12,10 +13,11 @@ import {
   estimateLoadedContextTokens,
   estimateProjectedContext,
   isCompletedResponse,
+  type UsageAnchor,
   usageInputTokens,
 } from "./context-usage.ts";
 import type { StatusLineState } from "./state.ts";
-import { contextLevel, contextWindow, formatTokens } from "./status-line.ts";
+import { contextWindow, formatTokens } from "./status-line.ts";
 
 export function estimateLoadedContext(
   pi: ExtensionAPI,
@@ -39,30 +41,6 @@ export function estimateLoadedContext(
   );
 }
 
-function compactionReserveTokens(
-  pi: ExtensionAPI,
-  model: { provider: string; id: string } | undefined,
-): number | undefined {
-  // Compat cast: Prime Agent's transport predates getSettings().
-  const settings = (pi as { getSettings?: ExtensionAPI["getSettings"] }).getSettings?.();
-  if (!settings) return DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-  const compaction = settings.compaction;
-  if (compaction?.enabled === false) return undefined;
-  // Same resolution order as SettingsManager.getCompactionReserveTokens(),
-  // which rejects anything but a non-negative safe integer. Settings are
-  // user-edited JSON; fall back to the default instead of throwing in render.
-  const valid = (value: unknown): value is number =>
-    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-  const entry: unknown = model ? compaction?.modelOverrides?.[`${model.provider}/${model.id}`] : undefined;
-  if (entry !== undefined && (typeof entry !== "object" || entry === null)) {
-    return DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-  }
-  const override = (entry as { reserveTokens?: unknown } | undefined)?.reserveTokens;
-  if (valid(override)) return override;
-  if (override === undefined && valid(compaction?.reserveTokens)) return compaction.reserveTokens;
-  return DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-}
-
 /**
  * Per-request and per-branch bookkeeping that lives beside StatusLineState.
  * Event handlers in index.ts read and write these fields directly.
@@ -73,11 +51,11 @@ export interface ContextTrackerState {
   requestLoadedContextTokens: number | undefined;
   registeredLoadedContextTokens: number | undefined;
   runSystemPromptOptions: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
-  provenUsage: AssistantMessage | undefined;
+  provenUsage: UsageAnchor | undefined;
   usageLoadedContextTokens: number | undefined;
   requestSystemPromptOverride: string | undefined;
   contextLeafId: string | null | undefined;
-  projectionLeafId: string | null | undefined;
+  projection: { sessionId: string; leafId: string | null; messages: SessionProjection["messages"] } | undefined;
   contextRefreshQueued: boolean;
   contextRevision: number;
   requestContextRevision: number;
@@ -114,7 +92,7 @@ export function createContextTracker(
     usageLoadedContextTokens: undefined,
     requestSystemPromptOverride: undefined,
     contextLeafId: undefined,
-    projectionLeafId: undefined,
+    projection: undefined,
     contextRefreshQueued: false,
     contextRevision: 0,
     requestContextRevision: 0,
@@ -137,7 +115,11 @@ export function createContextTracker(
     // transport lacks projection; keep its existing fallback.
     if (!ctx.sessionManager.buildSessionProjection) return false;
     const projection = ctx.sessionManager.buildSessionProjection();
-    tracking.projectionLeafId = ctx.sessionManager.getLeafId();
+    tracking.projection = {
+      sessionId: ctx.sessionManager.getSessionId(),
+      leafId: ctx.sessionManager.getLeafId(),
+      messages: projection.messages,
+    };
     const branch = ctx.sessionManager.getBranch();
     state.responseModel = undefined;
     for (let index = projection.messages.length - 1; index >= 0; index--) {
@@ -241,13 +223,25 @@ export function createContextTracker(
     let changed = false;
     let contextEdited = false;
     let compacted = false;
-    let systemChanged = false;
+    let needsProjection = false;
+    const model = contextModel(ctx);
     // Inspect only newly appended entries, outside render/streaming. Boundary
     // compactions emit entry_appended, not the extension's session_compact event.
     while (entry && entry.id !== tracking.contextLeafId) {
       if (entry.type === "context_edit") contextEdited = true;
       if (entry.type === "compaction") compacted = true;
-      if (entry.type === "message" && entry.message.role === "system") systemChanged = true;
+      // Idle sendMessage and boundary drafts bypass extension message_end.
+      // Reconcile from the projection rather than double-counting live reports.
+      if (entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "system")) {
+        needsProjection = true;
+      }
+      // A model switch can discard the live request before its old assistant
+      // is persisted. Count its content, never its other-model tokenization.
+      if (entry.type === "message" && entry.message.role === "assistant" &&
+          (tracking.requestContextRevision !== tracking.contextRevision ||
+            !assistantMatchesModel(entry.message, { provider: model?.provider, id: model?.id }))) {
+        needsProjection = true;
+      }
       if (estimate && entry.type === "message" && entry.message.role === "bashExecution") {
         const next = estimateContextWithMessage(estimate, entry.message);
         changed ||= next !== estimate;
@@ -258,9 +252,9 @@ export function createContextTracker(
     tracking.contextLeafId = leafId;
     if (contextEdited || compacted) tracking.contextRevision++;
     if (compacted) resetCompactedContext();
-    if (contextEdited || compacted || systemChanged) {
-      if (compacted) snapshotContextUsage(ctx);
-      else rebuildProjectedContext(ctx);
+    if (contextEdited || compacted || needsProjection) {
+      state.contextEstimate = undefined;
+      snapshotContextUsage(ctx);
       if (state.requestContextEstimate) state.requestContextEstimate = state.contextEstimate;
       requestRender();
     } else if (changed) setContextEstimate(estimate);

@@ -1,18 +1,21 @@
 // Timing grammar and schedule math. No Pi imports: the launchd dispatcher runs this under plain node.
 import { CronExpressionParser } from "cron-parser";
 
+/** `until` is an inclusive cutoff for scheduled slots, in epoch milliseconds. */
 export type Schedule =
   | { kind: "once"; at: number }
-  | { kind: "every"; ms: number; anchor: number }
-  | { kind: "cron"; expr: string };
+  | { kind: "every"; ms: number; anchor: number; until?: number }
+  | { kind: "cron"; expr: string; until?: number };
 
-export const TIMING_HELP = 'in 20 minutes | at 5pm | tomorrow 9am | friday 3pm | on 2026-12-01 10:00 | every 2h | every day at 5am | weekdays 9:00 | every monday 10am | hourly | cron "*/15 * * * *"';
+export const TIMING_HELP = 'in 20 minutes | at 5pm | tomorrow 9am | friday 3pm | on 2026-12-01 10:00 | every 2h | every 5m for the next hour | every day at 5am | weekdays 9:00 | every monday 10am | hourly | cron "*/15 * * * *"';
 
 /** The grammar did not recognize the timing at all; callers may try a model instead. */
 export class UnknownTimingError extends Error {}
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
+const MAX_DATE = 100_000_000 * DAY; // ECMAScript Date range
+const COMPACT_DURATION = /^(?:\d+[smhdw])+$/i;
 const UNITS: Record<string, number> = { s: 1000, m: MINUTE, h: 60 * MINUTE, d: DAY, w: 7 * DAY };
 const UNIT_WORDS: Record<string, number> = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
@@ -32,21 +35,41 @@ const WEEKDAYS: Record<string, number> = {
  */
 const UNIT = String.raw`(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|months?|years?)`;
 const DAY_WORD = String.raw`(?:(?:sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sunday|monday|tuesday|wednesday|thursday|friday|saturday)s?|weekdays?|weekends?|daily|everyday|weekly|monthly|yearly|hourly|tomorrow|today|tonight)`;
+const MEASURE = String.raw`[+-]?(?:\d+(?:\.\d+)?\s*${UNIT})+`;
+// Recognize more than we can parse: unsupported spans must not become part of an endless task.
+const ONES = "one|two|three|four|five|six|seven|eight|nine";
+const QUANTITY = String.raw`(?:\d+|${ONES}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\s](?:${ONES}))?)`;
+const SPAN = String.raw`(?:${MEASURE}|(?:an?|(?:a\s+)?half(?:\s+an?)?|${QUANTITY}(?:\s+and\s+a\s+half)?)\s+${UNIT})`;
+// Bare counts may be finite task text ("in 5m once"). Only a rate is always more timing.
+const RUN_COUNT = String.raw`(?:once|twice|thrice|${QUANTITY}\s*(?:runs?|times?))`;
+const RATE = String.raw`\s+(?:(?:an?|per|each|every)\s+(?:${UNIT}|${DAY_WORD}|${SPAN})|hourly|daily|weekly|monthly|yearly)\b`;
 const TIMING_CORE = [
   String.raw`\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)`, String.raw`\d{1,2}:\d{2}`, "noon", "midnight", DAY_WORD,
-  String.raw`(?:every|each)\s+(?:other|\d+|an?|day|week|month|year|${UNIT}|${DAY_WORD})`,
-  String.raw`(?:next|this|coming|following)\s+(?:week|month|year|${DAY_WORD})`,
+  String.raw`(?:every|each)\s+(?:other|${MEASURE}|\d+|an?|${UNIT}|${DAY_WORD}|\w+\s+${UNIT})`,
+  String.raw`(?:the\s+)?(?:next|this|coming|following)\s+(?:${SPAN}|${UNIT}|${DAY_WORD})`,
   String.raw`(?:the\s+)?\d{1,2}(?:st|nd|rd|th)`, String.raw`(?:the\s+)?day\s+after\s+tomorrow`,
-  String.raw`\d+\s*${UNIT}`, String.raw`an?\s+(?:half|hour|day|week|month)`, "utc", "gmt", "[ecmp][sd]t",
+  String.raw`(?:business|working)\s+(?:days?|hours?)`, "workdays?",
+  String.raw`\d{4}-\d{2}-\d{2}`, String.raw`(?:at|and|or|from|to)\s+\d{1,2}`, SPAN, `${RUN_COUNT}${RATE}`, String.raw`an?\s+half`,
+  "utc|gmt|[ecmp][sd]?t|[ecw]es?t|bst|ist|jst|a[ew][sd]t|eastern|central|mountain|pacific",
+  String.raw`(?:africa|america|antarctica|asia|atlantic|australia|europe|indian|pacific|etc)/[\w+-]+`, String.raw`[+-]\d{2}:?\d{2}`,
 ].join("|");
-const TIMING_WORD = new RegExp(String.raw`^(?:(?:except|excluding|until|till|through|thru|starting|beginning|between|unless)\b|(?:(?:and|or|&|at|on|in|from|to|for|after|before|by|then)\s+){0,2}(?:${TIMING_CORE})(?![\w']))`, "i");
+const QUALIFIER = "except|excluding|until|till|through|thru|starting|beginning|ending|between|unless|during|within|cron";
+const CONNECTOR = "and|or|&|at|on|in|from|to|for|after|before|by|then|only";
+const TIMING_WORD = new RegExp(String.raw`^[,;:(\s]*(?:(?:${CONNECTOR})\s+){0,2}(?:${QUALIFIER}|${TIMING_CORE})(?![\w'])`, "i");
+// Check even after the task. "Twice" limits runs; "twice a day" is just a frequency.
+const LIMITS = [
+  "until|till", String.raw`(?:through|thru)\s+(?:${TIMING_CORE})`,
+  String.raw`(?:for|over)\s+${SPAN}`, String.raw`(?:next|coming|following)\s+(?:${SPAN}|${UNIT})`,
+  String.raw`${RUN_COUNT}(?!${RATE})`,
+].join("|");
+export const TIME_LIMIT = new RegExp(String.raw`\b(?:${LIMITS})(?![\w'])`, "i");
 
 /** "1h30m" -> milliseconds; undefined when the token is not a compact duration. */
 export function parseDuration(token: string): number | undefined {
-  if (!/^(\d+[smhdw])+$/i.test(token)) return undefined;
+  if (!COMPACT_DURATION.test(token)) return undefined;
   let total = 0;
   for (const [, count, unit] of token.toLowerCase().matchAll(/(\d+)([smhdw])/g)) total += Number(count) * UNITS[unit];
-  return total || undefined;
+  return total > 0 && total <= MAX_DATE ? total : undefined;
 }
 
 export function formatDuration(ms: number): string {
@@ -115,27 +138,34 @@ function durationPart(tokens: string[], index: number, bare: boolean): (Match<nu
   const token = tokens[index] ?? "";
   const compact = parseDuration(token);
   if (compact) return { value: compact, end: index + 1, unit: UNITS[token.at(-1)!.toLowerCase()] };
+  if (COMPACT_DURATION.test(token)) throw new Error("Duration must be positive and within date range.");
   const unit = UNIT_WORDS[tokens[index + 1] ?? ""];
-  if (unit && /^\d+$/.test(token) && Number(token) > 0) return { value: Number(token) * unit, end: index + 2, unit };
+  if (unit && /^\d+$/.test(token)) return { value: Number(token) * unit, end: index + 2, unit };
   if (unit && (token === "a" || token === "an")) return { value: unit, end: index + 2, unit };
-  if (bare && UNIT_WORDS[token] && token.length > 1) return { value: UNIT_WORDS[token], end: index + 1, unit: UNIT_WORDS[token] };
+  if (bare && UNIT_WORDS[token] && token.length > 1 && !token.endsWith("s")) return { value: UNIT_WORDS[token], end: index + 1, unit: UNIT_WORDS[token] };
   return undefined;
 }
 
 /** One or more parts: "1 hour 30 minutes", "1h, 30m", "3 hours and 15 minutes", "an hour and a half". */
-function durationAt(tokens: string[], index: number, bare: boolean): Match<number> | undefined {
+function durationAt(tokens: string[], index: number, bare: boolean, now: number): Match<number> | undefined {
   const first = durationPart(tokens, index, bare);
   if (!first) return undefined;
   let { value, end, unit } = first;
   for (;;) {
     const skip = tokens[end] === "and" ? 1 : 0;
-    if (tokens[end + skip] === "a" && tokens[end + skip + 1] === "half") return { value: value + unit / 2, end: end + skip + 2 };
+    if (tokens[end + skip] === "a" && tokens[end + skip + 1] === "half") {
+      value += unit / 2;
+      end += skip + 2;
+      break;
+    }
     const part = durationPart(tokens, end + skip, false);
-    if (!part) return { value, end };
+    if (!part) break;
     value += part.value;
     end = part.end;
     unit = part.unit;
   }
+  if (!Number.isSafeInteger(value) || value <= 0 || now + value > MAX_DATE) throw new Error("Duration must be positive and within date range.");
+  return { value, end };
 }
 
 function weekday(token: string | undefined): number | undefined {
@@ -212,7 +242,7 @@ function grammar(text: string, now: number): { schedule: Schedule; rest: string 
   const { tokens, rest } = tokenize(text, 12);
   if (tokens[0] === "hourly") return { schedule: { kind: "cron", expr: "0 * * * *" }, rest: rest(1) };
   if (tokens[0] === "in") {
-    const duration = durationAt(tokens, 1, false);
+    const duration = durationAt(tokens, 1, false, now);
     if (duration) return { schedule: { kind: "once", at: now + duration.value }, rest: rest(duration.end) };
   }
   // A day first: "every day at 5am", "weekdays 9:00", "tomorrow 9am", "friday 3pm".
@@ -225,7 +255,7 @@ function grammar(text: string, now: number): { schedule: Schedule; rest: string 
     return { schedule: build(day.value, clock.value, now), rest: rest(clock.end) };
   }
   if (tokens[0] === "every" || tokens[0] === "each") {
-    const duration = durationAt(tokens, 1, true);
+    const duration = durationAt(tokens, 1, true, now);
     if (duration) {
       if (duration.value < MINUTE) throw new Error("Shortest interval is 1m.");
       return { schedule: { kind: "every", ms: duration.value, anchor: now }, rest: rest(duration.end) };
@@ -249,27 +279,44 @@ function grammar(text: string, now: number): { schedule: Schedule; rest: string 
  */
 export function parseTiming(input: string, now = Date.now()): { schedule: Schedule; rest: string } {
   const parsed = grammar(input.trim(), now);
-  if (TIMING_WORD.test(parsed.rest)) throw new UnknownTimingError(`Could not read the whole timing in "${input.trim()}".`);
+  const { schedule } = parsed;
+  // Reserve "for" after a recurrence for its duration, but keep tasks like "for each PR ...".
+  const limit = /^for(?!\s+(?:each|every)\b)(?:\s+((?:the\s+)?next))?(?:\s+|$)/i.exec(parsed.rest);
+  if (schedule.kind !== "once" && limit) {
+    const suffix = tokenize(parsed.rest.slice(limit[0].length), 12);
+    const duration = durationAt(suffix.tokens, 0, !!limit[1], now);
+    if (!duration) throw new UnknownTimingError('Expected a duration, e.g. "for 2 hours" or "for the next hour".');
+    schedule.until = now + duration.value;
+    if (nextRun(schedule, now) === undefined) throw new Error("No run falls within that duration.");
+    parsed.rest = suffix.rest(duration.end);
+  }
+  const unbounded = schedule.kind !== "once" && schedule.until === undefined;
+  if (TIMING_WORD.test(parsed.rest) || (unbounded && TIME_LIMIT.test(parsed.rest))) {
+    throw new UnknownTimingError(`Could not read the whole timing in "${input.trim()}".`);
+  }
   return parsed;
 }
 
 /** First slot strictly after `after`, or undefined when the schedule is over. */
 export function nextRun(schedule: Schedule, after: number): number | undefined {
-  switch (schedule.kind) {
-    case "once":
-      return schedule.at > after ? schedule.at : undefined;
-    case "every": {
-      // Slots are anchor + k*ms for k >= 1, so they stay on the grid set at creation.
-      const k = Math.max(1, Math.floor((after - schedule.anchor) / schedule.ms) + 1);
-      return schedule.anchor + k * schedule.ms;
-    }
-    case "cron":
-      return CronExpressionParser.parse(schedule.expr, { currentDate: new Date(after) }).next().getTime();
+  if (schedule.kind === "once") return schedule.at > after ? schedule.at : undefined;
+  const limit = schedule.until ?? MAX_DATE;
+  if (after >= limit) return undefined;
+  let next: number;
+  if (schedule.kind === "every") {
+    // Slots are anchor + k*ms for k >= 1, so they stay on the grid set at creation.
+    const k = Math.max(1, Math.floor((after - schedule.anchor) / schedule.ms) + 1);
+    next = schedule.anchor + k * schedule.ms;
+  } else {
+    next = CronExpressionParser.parse(schedule.expr, { currentDate: new Date(after) }).next().getTime();
   }
+  return next <= limit ? next : undefined;
 }
 
 /** Latest slot in (since, now], or undefined. Older missed slots are deliberately ignored. */
 export function lastDue(schedule: Schedule, now: number, since: number): number | undefined {
+  if (schedule.kind !== "once" && schedule.until !== undefined) now = Math.min(now, schedule.until);
+  if (now <= since) return undefined;
   let slot: number | undefined;
   switch (schedule.kind) {
     case "once":
@@ -281,15 +328,18 @@ export function lastDue(schedule: Schedule, now: number, since: number): number 
       break;
     }
     case "cron": {
-      // Gate on nextRun so both share cron-parser's DST rules: a slot repeated when clocks go back
-      // runs once, and one skipped when they go forward runs at the shifted time nextRun reports.
-      const next = nextRun(schedule, since);
-      if (next === undefined || next > now) return undefined;
-      // prev() is strictly before currentDate; start one second late so a slot at exactly `now` counts.
-      const expression = CronExpressionParser.parse(schedule.expr, { currentDate: new Date(now + 1000) });
-      let previous = expression.prev().getTime();
-      if (previous > now) previous = expression.prev().getTime();
-      slot = Math.max(next, previous);
+      // prev() is strictly before its cursor. Use it only to seek near now: it can miss a
+      // spring-forward slot or choose the second copy of a repeated hour. Setting a local
+      // field selects the earlier copy. Walk forward from there using nextRun's DST rules.
+      const expression = CronExpressionParser.parse(schedule.expr, { currentDate: new Date(now + 1) });
+      const previous = expression.prev().toDate().setMilliseconds(0);
+      let cursor = Math.max(since, previous - 1);
+      while (cursor < now) {
+        // Like nextRun, start each step without the preceding step's spring-forward marker.
+        expression.reset(new Date(cursor));
+        cursor = expression.next().getTime();
+        if (cursor <= now) slot = cursor;
+      }
       break;
     }
   }
@@ -321,16 +371,17 @@ export function upcoming(schedule: Schedule, now: number, count: number): string
 }
 
 export function describeSchedule(schedule: Schedule, now = Date.now()): string {
+  const limit = schedule.kind !== "once" && schedule.until !== undefined ? ` until ${formatDateTime(schedule.until)}` : "";
   switch (schedule.kind) {
     case "once": return `at ${formatTime(schedule.at, now)}`;
-    case "every": return `every ${formatDuration(schedule.ms)}`;
+    case "every": return `every ${formatDuration(schedule.ms)}${limit}`;
     case "cron": {
       // Readable names for what the grammar generates; anything else stays raw cron.
       const match = /^(\d+) (\d+) \* \* (\*|1-5|0,6|[0-6])$/.exec(schedule.expr);
-      if (!match) return `cron ${schedule.expr}`;
+      if (!match) return `cron ${schedule.expr}${limit}`;
       const time = `${match[2].padStart(2, "0")}:${match[1].padStart(2, "0")}`;
       const days = match[3] === "*" ? "daily" : match[3] === "1-5" ? "weekdays" : match[3] === "0,6" ? "weekends" : `every ${DAY_NAMES[Number(match[3])]}`;
-      return `${days} ${time}`;
+      return `${days} ${time}${limit}`;
     }
   }
 }

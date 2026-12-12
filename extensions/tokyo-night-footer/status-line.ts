@@ -1,9 +1,10 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { contextLevel } from "../shared/context-level.ts";
 import { normalizeAgentTitle } from "./agent-title.ts";
 import { isCodexFastModeRequested } from "./codex-fast-mode.ts";
-import { RESET_ALL, tone } from "./colors.ts";
+import { RESET_ALL, sessionBorderColor, tone } from "./colors.ts";
 import type { ContextTokenEstimate } from "./context-usage.ts";
 import type { StatusLineState } from "./state.ts";
 import { formatFirstTokenLatency } from "./throughput.ts";
@@ -172,27 +173,7 @@ function renderStatusGroup(
   return ` ${segments.map((segment) => segment.content).join(` ${separator} `)} `;
 }
 
-type ContextLevel = "normal" | "warning" | "error";
-
-/**
- * Colors track Pi's auto-compaction threshold (window - compaction.reserveTokens)
- * when known, so red warns before compaction rather than ~2% before it.
- */
-export function contextLevel(
-  tokens: number | null | undefined,
-  contextWindow: number,
-  compactionReserveTokens: number | undefined,
-): ContextLevel {
-  if (tokens === null || tokens === undefined || contextWindow <= 0) return "normal";
-  const threshold = compactionReserveTokens === undefined
-    ? contextWindow
-    : contextWindow - compactionReserveTokens;
-  // Pi's shouldCompact() is `tokens > window - reserve`: a reserve that
-  // consumes the whole window means every request is at the threshold.
-  if (threshold <= 0) return "error";
-  const percent = (tokens / threshold) * 100;
-  return percent > 90 ? "error" : percent > 70 ? "warning" : "normal";
-}
+export { contextLevel };
 
 function contextSegment(
   contextWindow: number,
@@ -358,9 +339,15 @@ function buildLeftSegments(
   return segments;
 }
 
-export function currentAgentTitle(pi: ExtensionAPI): string | undefined {
-  const sessionName = pi.getSessionName();
-  return sessionName === undefined ? undefined : normalizeAgentTitle(sessionName);
+export function currentAgentTitle(pi: ExtensionAPI, ctx: ExtensionContext, state: StatusLineState) {
+  const sessionId = ctx.sessionManager.getSessionId();
+  if (!state.sessionTitle || state.sessionTitle.sessionId !== sessionId) {
+    // getSessionName() walks backwards through session entries, even for an
+    // unnamed session. Cache negative results too, until session_info_changed.
+    const name = normalizeAgentTitle(pi.getSessionName() ?? "");
+    state.sessionTitle = { sessionId, name, border: sessionBorderColor(name) };
+  }
+  return state.sessionTitle;
 }
 
 export function renderTopBorder(

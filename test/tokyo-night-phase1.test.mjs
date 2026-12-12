@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { CustomEditor, SessionManager, estimateTokens } from "@earendil-works/pi-coding-agent";
-import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, lazyStream } from "@earendil-works/pi-ai";
 import { estimateProjectedContext, estimateRequestContextTokens } from "../extensions/tokyo-night-footer/context-usage.ts";
-import { CombinedAutocompleteProvider, CURSOR_MARKER } from "@earendil-works/pi-tui";
+import { CombinedAutocompleteProvider, CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
 import footer from "../extensions/tokyo-night-footer/index.ts";
 
 const physical = { api: "test", provider: "test", id: "physical", name: "Physical", contextWindow: 100_000, reasoning: true };
@@ -87,6 +87,35 @@ test("real editor translates clicks, wrapped Unicode, scrolling, focus, resize a
   h.stop();
 });
 
+test("tiny widths with native padding and wide graphemes keep every row and cursor in bounds", () => {
+  const h = harness(); h.start();
+  h.editor.focused = true;
+  for (const padding of [0, 1, 2, 3]) {
+    h.editor.setPaddingX(padding);
+    for (const text of ["日本語", "e\u0301\u{1f469}\u200d\u{1f4bb}", "\u0915\u094d".repeat(6), "abc\n語".repeat(10)]) {
+      h.editor.setText(text);
+      for (let width = 1; width <= 20; width++) {
+        const lines = h.render(width);
+        assert.ok(lines.every((line) => visibleWidth(line) <= width), `${width} cols, padding ${padding}`);
+        assert.ok(lines.some((line) => line.includes(CURSOR_MARKER)));
+      }
+      assert.equal(h.editor.getText(), text);
+    }
+  }
+  h.editor.setText("日本語");
+  h.editor.setPaddingX(1);
+  const native = new CustomEditor(h.tui, h.editorTheme, h.keybindings, { paddingX: 1 });
+  native.focused = true;
+  native.setText(h.editor.getText());
+  const lines = h.render(9);
+  assert.deepEqual(lines, native.render(9));
+  const event = mouse(4, 1, 9, lines.length);
+  assert.deepEqual(h.editor.handleMouse(event), native.handleMouse(event));
+  assert.deepEqual(h.editor.getCursor(), native.getCursor());
+  assert.match(stripVTControlCharacters(h.render(80)[0]), /^╭/);
+  h.stop();
+});
+
 test("real autocomplete first/last rows and wheel use shifted hit regions", async () => {
   const h = harness(); h.start();
   h.editor.setAutocompleteProvider(new CombinedAutocompleteProvider([
@@ -145,6 +174,57 @@ test("canonical context edits replace/omit old usage, survive reload/tree and do
   h.stop();
 });
 
+test("idle custom reports and live custom events reconcile once outside render", async () => {
+  const h = harness(); h.start();
+  const initialReads = h.reads;
+  h.session.appendCustomMessageEntry("report", "abcd", false);
+  for (let i = 0; i < 10; i++) h.render();
+  assert.equal(h.reads, initialReads);
+  await flush();
+  assert.match(h.text, /~3\/100k/);
+  assert.equal(h.reads, initialReads + 1);
+  h.emit("message_end", { message: { role: "custom", content: "12345678" } });
+  h.session.appendCustomMessageEntry("report", "12345678", true);
+  h.emit("agent_settled");
+  assert.match(h.text, /~5\/100k/);
+  const reads = h.reads;
+  for (let i = 0; i < 50; i++) h.render();
+  await flush();
+  assert.equal(h.reads, reads);
+  h.stop();
+});
+
+test("switching models midstream includes the late persisted answer, not its old usage", () => {
+  const h = harness(); h.start(); h.request();
+  h.emit("message_start", { message: assistant(50_000, 0) });
+  h.ctx.model = h.ctx.modelRegistry.find("test", "small");
+  h.emit("model_select");
+  const reads = h.reads;
+  h.finish(assistant(50_000, 1_000, { content: [{ type: "text", text: "x".repeat(4_000) }] }));
+  assert.equal(h.reads, reads, "message_end runs before the append");
+  h.emit("agent_settled");
+  assert.match(h.text, /~1\.0k\/10k/);
+  assert.doesNotMatch(h.text, /51k| tps/);
+  h.request(); h.finish(assistant(300, 10, { model: "small" })); h.emit("agent_settled");
+  assert.match(h.text, /[◫] 310\/10k/);
+  h.stop();
+});
+
+test("an unchanged assistant cannot anchor a request with altered preceding history", () => {
+  const h = harness();
+  h.session.appendMessage({ role: "system", content: "12345678", timestamp: 0 });
+  h.session.appendMessage({ role: "user", content: "abcd", timestamp: 1 });
+  h.session.appendCustomMessageEntry("report", "12345678", true);
+  h.session.appendMessage(assistant(49_000, 1_000));
+  h.start(); h.request(); assert.match(h.text, /~50k\/100k/);
+  h.request((messages) => messages.filter((message) => message.role !== "custom"));
+  assert.match(h.text, /~4\/100k/);
+  h.request((messages) => { messages[1].content = "wxyz"; return messages; });
+  assert.match(h.text, /~6\/100k/);
+  h.request(); assert.match(h.text, /~50k\/100k/);
+  h.stop();
+});
+
 test("canonical compaction and hidden !! never restore retained pre-edit/pre-compaction usage", async () => {
   const h = harness();
   const old = h.session.appendMessage(assistant(49_000, 1_000));
@@ -190,11 +270,107 @@ test("switching to virtual uses a response before selection; unknown windows sta
   }
 });
 
+test("resume titles use only projected user text and bill the routed model even for rejected titles", async () => {
+  const h = harness(virtual, SessionManager.inMemory("/work"), "");
+  const prompts = [], records = [];
+  h.pi.appendUsage = (record) => records.push(record);
+  const result = assistant(100, 4, { content: [{ type: "text", text: "<title/>" }] });
+  h.ctx.modelRegistry.streamSimple = (_model, context) => {
+    prompts.push(context.messages[0].content[0].text);
+    return { result: async () => result };
+  };
+  const omitted = h.session.appendMessage({ role: "user", content: "omitted", timestamp: 0 });
+  h.session.appendContextEdit(omitted, null);
+  h.session.appendCustomMessageEntry("report", "extension text", true);
+  h.start(); h.emit("agent_settled"); await flush();
+  assert.deepEqual(prompts, []);
+  const edited = h.session.appendMessage({ role: "user", content: "original", timestamp: 1 });
+  h.session.appendContextEdit(edited, { content: "superseded" });
+  h.session.appendContextEdit(edited, { content: [{ type: "text", text: "replacement" }] });
+  h.emit("session_start", { reason: "resume" }); await flush();
+  assert.deepEqual(prompts, ["<user>\nreplacement\n</user>"]);
+  assert.deepEqual(records, [{ kind: "session_title", provider: "test", model: "physical", usage: result.usage }]);
+  h.session.appendCompaction("summary", null, 100);
+  h.emit("agent_settled"); await flush();
+  assert.equal(prompts.length, 1);
+  h.stop();
+});
+
+test("title setup failures, aborts and unrouted virtual results leave no usage entries", async () => {
+  for (const model of [physical, virtual]) {
+    const h = harness(model, SessionManager.inMemory("/work"), "");
+    const records = [];
+    h.pi.appendUsage = (record) => records.push(record);
+    let attempts = 0;
+    h.ctx.modelRegistry.streamSimple = (selection) => {
+      attempts++;
+      if (attempts === 3) {
+        return { result: async () => assistant(12, 0, { api: "pi-virtual", provider: "router", model: "auto", stopReason: "error" }) };
+      }
+      // Pi resolves setup failures to zero-usage AssistantMessages, not rejected promises.
+      return lazyStream(selection, async () => { throw Error("setup failed"); }, undefined,
+        attempts === 2 ? AbortSignal.abort() : undefined);
+    };
+    h.session.appendMessage({ role: "user", content: "Title this", timestamp: 0 });
+    h.start(); await flush();
+    for (let i = 0; i < 3; i++) { h.emit("agent_settled"); await flush(); }
+    assert.equal(attempts, 3);
+    assert.deepEqual(records, []);
+    assert.equal(h.title, "");
+    h.stop();
+  }
+});
+
+test("title usage preserves billed failures and prefers the provider's response model", async () => {
+  const h = harness(virtual, SessionManager.inMemory("/work"), "");
+  const records = [];
+  h.pi.appendUsage = (record) => records.push(record);
+  const failed = assistant(0, 0, { stopReason: "error", responseModel: "billed-model" });
+  failed.usage.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01, totalFromProvider: true };
+  const aborted = assistant(15, 0, { stopReason: "aborted" });
+  aborted.usage.totalTokens = 0; // recover from the individual buckets
+  const success = assistant(20, 4, { responseModel: "resolved-model", content: [{ type: "text", text: "<title>Title task</title>" }] });
+  const results = [failed, aborted, success];
+  h.ctx.modelRegistry.streamSimple = () => ({ result: async () => results.shift() });
+  h.session.appendMessage({ role: "user", content: "Title this", timestamp: 0 });
+  h.start(); await flush();
+  h.emit("agent_settled"); await flush();
+  assert.equal(h.title, "");
+  h.emit("agent_settled"); await flush();
+  assert.equal(h.title, "Title task");
+  assert.deepEqual(records, [
+    { kind: "session_title", provider: "test", model: "billed-model", usage: failed.usage },
+    { kind: "session_title", provider: "test", model: "physical", usage: aborted.usage },
+    { kind: "session_title", provider: "test", model: "resolved-model", usage: success.usage },
+  ]);
+  h.stop();
+});
+
+test("session name and border accent are cached even when unnamed, until rename or identity change", () => {
+  const h = harness(physical, SessionManager.inMemory("/work"), "");
+  let reads = 0;
+  h.pi.getSessionName = () => { reads++; return h.title; };
+  h.ctx.ui.theme = { ...h.ctx.ui.theme, name: "tokyo-night", getColorMode: () => "truecolor" };
+  h.start();
+  for (let i = 0; i < 50; i++) h.render();
+  assert.equal(reads, 1);
+  const unnamed = h.render()[0];
+  h.pi.setSessionName("User name"); h.emit("session_info_changed", { name: h.title });
+  assert.notEqual(h.render()[0], unnamed);
+  for (let i = 0; i < 50; i++) h.render();
+  assert.equal(reads, 2);
+  h.pi.setSessionName(""); h.session.getSessionId = () => "new session";
+  assert.equal(h.render()[0], unnamed);
+  assert.equal(reads, 3);
+  h.stop();
+});
+
 test("title generation dispatches virtual selection through neutral streamSimple and respects names/shutdown", async () => {
   const h = harness(virtual, undefined, undefined);
   // Explicit undefined invokes the default title; clear through the public name API simulation.
   const unnamed = harness(virtual, SessionManager.inMemory("/work"), "");
-  let resolve, signal, calls = 0;
+  let resolve, signal, calls = 0, usageRecords = 0;
+  unnamed.pi.appendUsage = () => usageRecords++;
   unnamed.ctx.modelRegistry.streamSimple = (model, _context, options) => {
     calls++; assert.equal(model.api, "pi-virtual"); signal = options.signal;
     return { result: () => new Promise((done) => { resolve = done; }) };
@@ -203,8 +379,8 @@ test("title generation dispatches virtual selection through neutral streamSimple
   unnamed.start(); assert.equal(calls, 1);
   unnamed.emit("before_agent_start", { messageType: "user", prompt: "second" }); assert.equal(calls, 1);
   unnamed.stop(); assert.equal(signal.aborted, true);
-  resolve(assistant(0, 0, { content: [{ type: "text", text: "<title>Wrong late title</title>" }] }));
-  await flush(); assert.equal(unnamed.title, "");
+  resolve(assistant(100, 4, { content: [{ type: "text", text: "<title>Wrong late title</title>" }] }));
+  await flush(); assert.equal(unnamed.title, ""); assert.equal(usageRecords, 0);
   h.start(); assert.equal(calls, 1); h.stop();
 });
 
@@ -299,7 +475,7 @@ test("canonical source order accepts equal/backwards timestamps after compaction
     // A request-local transform dropping the fresh anchor cannot resurrect the
     // future-dated retained response or use the fresh response's baseline.
     assert.equal(estimateRequestContextTokens(
-      projection.messages.filter((message) => message !== projected.provenUsage),
+      projection.messages.filter((message) => message !== projected.provenUsage.message),
       2, physical, undefined, true, projected.provenUsage,
     ).tokens, 4);
     // Unproven message arrays still use the conservative timestamp heuristic.
@@ -420,6 +596,40 @@ test("system changes after historical usage use replayed deltas once, including 
   session.appendMessage({ role: "system", content: "", sections: { base: "abcd", task: null }, timestamp: 3 });
   projection = session.buildSessionProjection();
   assert.equal(estimateProjectedContext(projection, session.getBranch(), 19, physical).estimate.tokens, 19_101);
+});
+
+test("external Git edits refresh on a natural paint after idle, without a polling timer", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000 });
+  const h = harness();
+  let calls = 0;
+  h.pi.exec = async () => ({ code: 0, stdout: ++calls === 1 ? "" : " M external\n" });
+  h.start(); h.render(); await flush();
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(calls, 1);
+  h.render(); await flush();
+  assert.equal(calls, 2);
+  assert.match(h.text, /main \*1/);
+  h.stop();
+});
+
+test("opt-in decorative idle frames never trigger periodic Git reads", async (t) => {
+  const previous = process.env.PI_TOKYO_NIGHT_IDLE_ANIMATION;
+  process.env.PI_TOKYO_NIGHT_IDLE_ANIMATION = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_TOKYO_NIGHT_IDLE_ANIMATION;
+    else process.env.PI_TOKYO_NIGHT_IDLE_ANIMATION = previous;
+  });
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000 });
+  const h = harness();
+  let calls = 0;
+  h.tui.requestRender = () => h.render();
+  h.pi.exec = async () => { calls++; return { code: 0, stdout: "" }; };
+  h.start(); h.render(); await flush();
+  t.mock.timers.tick(12_000); await flush();
+  assert.equal(calls, 1);
+  h.render(); await flush();
+  assert.equal(calls, 2);
+  h.stop();
 });
 
 test("Git UI labels unknown and stale without presenting failed reads as clean", async (t) => {

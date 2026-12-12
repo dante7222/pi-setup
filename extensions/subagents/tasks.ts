@@ -56,8 +56,8 @@ export interface Defaults {
 
 export const NAME = "[a-z][a-z0-9-]{0,31}";
 const NAME_PATTERN = new RegExp(`^${NAME}$`);
-/** Length workers are asked to keep their report under; the parent never cuts a report that met it. */
-export const REPORT_TARGET_CHARS = 1500;
+/** Worker writing target. Wide deliveries can require shorter previews. */
+export const REPORT_TARGET_CHARS = 900;
 
 /** Error for a `run` name that a queued or running subagent holds; says how to go on. */
 export function busyName(name: string): string {
@@ -83,23 +83,30 @@ export function validateTasks(inputs: readonly TaskInput[], defaults: Defaults, 
       throw new Error(`Unknown thinking level "${input.thinking}".`);
     }
     // Accept Pi's `model:thinking` shorthand.
-    const [, pattern, suffix] = /^(.*?)(?::([a-z]+))?$/.exec(input.model?.trim() ?? "") ?? [];
+    const requested = input.model?.trim() ?? "";
+    const [, pattern, suffix] = /^(.*?)(?::([a-z]+))?$/.exec(requested) ?? [];
     const suffixThinking = suffix && (THINKING_LEVELS as readonly string[]).includes(suffix) ? suffix as Thinking : undefined;
-    const modelPattern = suffix && !suffixThinking ? input.model!.trim() : pattern;
+    const modelPattern = suffix && !suffixThinking ? requested : pattern;
+    if (requested && !modelPattern) throw new Error(`Invalid model for "${input.name}": expected a model before :thinking.`);
     // An explicit model drops inherited thinking: levels are not portable across models.
     const model = modelPattern ? defaults.resolveModel(modelPattern) : defaults.model;
     const thinking = (input.thinking as Thinking | undefined) ?? suffixThinking ?? (modelPattern ? undefined : defaults.thinking);
-    const cwd = resolve(defaults.cwd, expandHome(input.cwd?.trim() || "."));
+    let cwd = resolve(defaults.cwd, expandHome(input.cwd?.trim() || "."));
     // A missing cwd would surface as a spawn ENOENT that names the node binary.
     if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`cwd for "${input.name}" is not a directory: ${cwd}`);
-    // A headless worker cannot ask, so an undecided project would load without its .pi resources
-    // even when the parent trusts it for this session. Canonicalize so symlinks escaping the
-    // trusted root do not inherit trust, while subdirectories inside it do.
+    // Approval applies only to the parent's exact project. Descendants can have
+    // their own .pi resources and explicit denials. Keep a parent's denial below it.
     let trusted: boolean | undefined;
     if (defaults.trusted !== undefined) {
       try {
-        const rel = relative(realpathSync(resolve(defaults.cwd)), realpathSync(cwd));
-        if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) trusted = defaults.trusted;
+        const canonical = realpathSync(cwd);
+        const rel = relative(realpathSync(defaults.cwd), canonical);
+        if (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+          // Use one spelling of the parent path for edit overlap and display.
+          // Never reuse a task-supplied symlink to launch an approved child.
+          cwd = resolve(defaults.cwd, rel);
+          if (!rel || !defaults.trusted) trusted = defaults.trusted;
+        }
       } catch { /* fail closed when canonicalization fails */ }
     }
     return { name: input.name, task: input.task, role, model, thinking, cwd, ...(trusted !== undefined ? { trusted } : {}) };

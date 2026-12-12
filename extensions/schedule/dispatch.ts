@@ -1,6 +1,6 @@
 // Background dispatcher, started by launchd every 60s under plain node (no Pi imports).
 //
-//   node dispatch.ts tick       run due jobs: record the slot, spawn a detached runner, exit
+//   node dispatch.ts tick       reserve due slots for detached runners, then exit
 //   node dispatch.ts run <id>   one run: spawn `pi -p` in the job's cwd, enforce the timeout, notify
 //
 // Environment (written into the LaunchAgent plist by launchd.ts):
@@ -12,8 +12,9 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, statSync, truncateSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { lastDue } from "./parse.ts";
-import { appendRun, claimJob, pruneRuns, readJobs, readLastRunAt, releaseJob, writeLastRunAt, type BackgroundJob, type RunRecord } from "./store.ts";
+import { appendRun, claimJob, readClaim, readJobs, readLastRunAt, releaseJob, trackChild, withStoreLock, writeLastRunAt, type BackgroundJob } from "./store.ts";
 
 /** A slot this late still counts as on time: ticks are 60s apart and launchd may delay one. */
 export const ON_TIME_MS = 2 * 60_000;
@@ -65,26 +66,51 @@ export function openLog(dir: string): number {
 }
 
 function tick(dir: string): void {
-  // launchd appends to this file forever; keep it bounded.
-  const logFile = join(dir, "logs", "dispatch.log");
-  try { if (statSync(logFile).size > LOG_LIMIT) truncateSync(logFile, 0); } catch { /* no log yet */ }
-  const now = Date.now();
-  const due = decide(readJobs(dir), (id) => readLastRunAt(dir, id), now, (job, error) => log(`${job.id} cannot be scheduled: ${errorText(error)}`));
-  if (!due.length) return;
-  const output = openLog(dir);
-  for (const { job, slot, action } of due) {
-    // Record the slot before acting: a crash loses this run instead of repeating it.
-    writeLastRunAt(dir, job.id, slot);
-    if (action === "missed") {
-      appendRun(dir, { id: job.id, status: "missed", slot, startedAt: now, endedAt: now, output: "Slot passed while the Mac was off or asleep; catch-up is off or too late." });
-      log(`${job.id} missed slot ${new Date(slot).toISOString()}`);
-      continue;
+  withStoreLock(dir, () => {
+    // Concurrent ticks must decide and reserve together. Never wait for a runner under this lock.
+    const logFile = join(dir, "logs", "dispatch.log");
+    try { if (statSync(logFile).size > LOG_LIMIT) truncateSync(logFile, 0); } catch { /* no log yet */ }
+    const now = Date.now();
+    const jobs = readJobs(dir);
+    // Reconcile dead runners even for consumed final slots, which never come due again.
+    const since = new Map<string, number>();
+    for (const job of jobs) {
+      try {
+        const active = readClaim(dir, job.id, claimMaxAge(job));
+        since.set(job.id, Math.max(active?.slot ?? 0, readLastRunAt(dir, job.id) ?? 0));
+      } catch (error) { log(`${job.id} cannot read state: ${errorText(error)}`); }
     }
-    // Detached and unreferenced: the tick exits now, and the plist's AbandonProcessGroup keeps launchd from killing the runner.
-    spawn(process.execPath, [fileURLToPath(import.meta.url), "run", job.id, String(slot)], { detached: true, stdio: ["ignore", output, output], env: process.env }).unref();
-    log(`${job.id} started for slot ${new Date(slot).toISOString()}`);
-  }
-  closeSync(output);
+    const due = decide(jobs.filter((job) => since.has(job.id)), (id) => since.get(id), now, (job, error) => log(`${job.id} cannot be scheduled: ${errorText(error)}`));
+    let output: number | undefined;
+    try {
+      for (const { job: { id }, slot, action } of due) {
+        if (action === "missed") {
+          appendRun(dir, { id, status: "missed", slot, startedAt: now, endedAt: now, output: "Slot passed while the Mac was off or asleep; catch-up is off or too late." });
+          writeLastRunAt(dir, id, slot);
+          log(`${id} missed slot ${new Date(slot).toISOString()}`);
+          continue;
+        }
+        const failed = (error: unknown) => {
+          const reason = `Could not start runner: ${errorText(error)}`;
+          log(`${id} ${reason}`);
+          appendRun(dir, { id, status: "error", retrySlot: slot, startedAt: now, endedAt: Date.now(), output: reason });
+        };
+        let child;
+        try {
+          output ??= openLog(dir);
+          child = spawn(process.execPath, [fileURLToPath(import.meta.url), "run", id, String(slot)], { detached: true, stdio: ["ignore", output, output] });
+        } catch (error) { failed(error); continue; }
+        // Failed spawns have no PID and emit 'error' on the next turn. Do not consume the slot.
+        child.once("error", failed);
+        if (!child.pid) continue;
+        child.unref();
+        writeLastRunAt(dir, id, slot, child.pid);
+        log(`${id} dispatched for slot ${new Date(slot).toISOString()}`);
+      }
+    } finally {
+      if (output !== undefined) closeSync(output);
+    }
+  });
 }
 
 function piCommand(): string[] {
@@ -100,48 +126,64 @@ const preview = (text: string, length: number) => {
 
 interface Outcome { status: "ok" | "error" | "timeout"; output: string }
 
-/** Process group of the running Pi, for the interrupt handler in run(). */
-let activeGroup: number | undefined;
-
-/** Run Pi in its own process group; on timeout, TERM then KILL the whole group. */
-function execute(argv: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<Outcome> {
-  return new Promise((resolveOutcome) => {
-    const [command, ...args] = argv;
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    activeGroup = child.pid;
+/** Keep the claim until the child exits. On timeout or interruption, TERM then KILL its group. */
+function execute(argv: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, sessionId: string) {
+  const [command, ...args] = argv;
+  const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const signalGroup = (signal: NodeJS.Signals) => { try { if (child.pid) process.kill(-child.pid, signal); } catch { /* group gone */ } };
+  let stopped: Outcome | undefined;
+  let escalation: NodeJS.Timeout | undefined;
+  const stop = (reason: Outcome) => {
+    if (stopped) return;
+    stopped = reason;
+    signalGroup("SIGTERM");
+    escalation = setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS);
+  };
+  const result = new Promise<Outcome>((resolveOutcome) => {
     let stdout = "";
     let stderr = "";
-    let timedOut = false;
     let done = false;
-    child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString("utf8"); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-2000); });
-    const signalGroup = (signal: NodeJS.Signals) => { try { if (child.pid) process.kill(-child.pid, signal); } catch { /* group gone */ } };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      signalGroup("SIGTERM");
-      setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS).unref();
-    }, timeoutMs);
-    const finish = (code: number | null, error?: Error) => {
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout = (stdout + chunk).slice(0, OUTPUT_LIMIT); });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-2000); });
+    const signals = ["SIGTERM", "SIGHUP", "SIGINT"] as const;
+    const interrupt = (signal: NodeJS.Signals) => {
+      process.exitCode = 1;
+      stop({ status: "error", output: `Interrupted by ${signal}.` });
+    };
+    for (const signal of signals) process.on(signal, interrupt);
+    const timer = setTimeout(() => stop({ status: "timeout", output: `Timed out after ${timeoutMs / 1000}s.` }), timeoutMs);
+    const finish = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      activeGroup = undefined;
-      // Pi may exit on TERM while a helper in its group ignores it; the KILL timer is unreferenced
-      // and would die with this process, so finish the job now.
-      if (timedOut) signalGroup("SIGKILL");
-      // A descendant may still hold the pipes; release them so this runner can exit.
-      child.stdout.destroy();
-      child.stderr.destroy();
-      const output = stdout.trim().slice(0, OUTPUT_LIMIT);
-      if (timedOut) resolveOutcome({ status: "timeout", output: output || `Timed out after ${Math.round(timeoutMs / 1000)}s.` });
-      else if (error || code !== 0) resolveOutcome({ status: "error", output: (error?.message ?? stderr.trim()) || `pi exited with code ${code}.` });
-      else resolveOutcome({ status: "ok", output });
+      clearTimeout(escalation);
+      for (const name of signals) process.off(name, interrupt);
+      // A helper can outlive Pi and hold its pipes even after the group received TERM.
+      if (stopped || signal) signalGroup("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const output = stdout.trim();
+      // Pi 1.10 warns on every fresh --session-id. Drop only the line for this exact session.
+      const warning = `Warning: No project session found with id '${sessionId}'; creating a new session with that id.`;
+      const diagnostic = stderr.split(/\r?\n/).filter((line) => stripVTControlCharacters(line) !== warning).join("\n").trim();
+      // Pi -p writes partial text on a length stop, but exits nonzero with the reason on stderr.
+      let failure = stopped;
+      if (!failure && error) failure = { status: "error", output: `Could not start Pi: ${error.message}` };
+      if (!failure && signal) failure = { status: "error", output: `Pi terminated by ${signal}.` };
+      if (!failure && code !== 0) failure = { status: "error", output: diagnostic || `Pi exited with code ${code}.` };
+      if (!failure && !output) failure = { status: "error", output: `Pi returned no assistant output. ${diagnostic}`.trim() };
+      if (!failure) resolveOutcome({ status: "ok", output });
+      else resolveOutcome({ ...failure, output: output ? `${failure.output}\nPartial output: ${output}`.slice(0, OUTPUT_LIMIT) : failure.output });
     };
-    child.once("error", (error) => finish(null, error));
-    // 'close' waits for the pipes; a detached descendant may hold them open, so bound the wait after 'exit'.
-    child.once("close", (code) => finish(code));
-    child.once("exit", (code) => { setTimeout(() => finish(code), 1000).unref(); });
+    child.once("error", (error) => finish(null, null, error));
+    child.once("close", finish);
+    // 'close' waits for the pipes; a detached descendant may hold them open, so bound the wait.
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      setTimeout(() => finish(code, signal), 1000).unref();
+    });
   });
+  return { pid: child.pid, result, stop };
 }
 
 /** Notification text travels as argv, so no AppleScript quoting is needed. */
@@ -156,55 +198,73 @@ function notify(title: string, subtitle: string, body: string): void {
 }
 
 async function run(dir: string, id: string, slot?: number): Promise<void> {
-  const job = readJobs(dir).find((candidate) => candidate.id === id);
-  if (!job) { log(`${id} not found`); return; }
   const startedAt = Date.now();
   const sessionId = randomUUID();
-  const record = (fields: Pick<RunRecord, "status" | "output"> & { sessionId?: string }) =>
-    appendRun(dir, { id, slot, startedAt, endedAt: Date.now(), ...fields });
-  // Skip, never queue: a slow run must not pile up behind itself.
-  if (!claimJob(dir, id, { pid: process.pid, startedAt, sessionId }, claimMaxAge(job))) {
-    record({ status: "skipped", output: "Previous run was still in progress." });
-    log(`${id} skipped: previous run still in progress`);
-    return;
-  }
-  // Logout or shutdown: stop Pi and leave a record instead of a stale claim and silence.
-  const interrupt = (signal: NodeJS.Signals) => {
-    try { if (activeGroup) process.kill(-activeGroup, "SIGTERM"); } catch { /* group gone */ }
-    record({ status: "error", output: `Interrupted by ${signal} (logout or shutdown).`, sessionId });
-    releaseJob(dir, id);
-    process.exit(1);
-  };
-  process.once("SIGTERM", interrupt);
-  process.once("SIGHUP", interrupt);
-  // launchd cannot wake a sleeping Mac, but a started run must not be cut off by idle sleep.
-  // -w ties the assertion to this runner, so it is released when the runner exits, even if killed.
-  if (process.platform === "darwin") spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref();
-  try {
-    let outcome: Outcome;
-    try {
-      if (!existsSync(job.cwd)) outcome = { status: "error", output: `Working directory not found: ${job.cwd}` };
-      else {
-        const argv = [...piCommand(), "-p", "--session-id", sessionId, "--name", `schedule ${id}: ${preview(job.prompt, 40)}`];
-        if (job.model) argv.push("--model", job.model);
-        if (job.tools) argv.push("--tools", job.tools);
-        // `--` ends option parsing, so a prompt starting with "-" stays a prompt. Pi still reads an
-        // argument starting with "@" as a file to attach; a leading space keeps it text.
-        argv.push("--", job.prompt.startsWith("@") ? ` ${job.prompt}` : job.prompt);
-        // PI_SCHEDULE_RUN makes the child's own copy of this extension stay inert.
-        outcome = await execute(argv, job.cwd, { ...process.env, PI_SCHEDULE_RUN: id }, job.timeoutSec * 1000);
+  const claim = { pid: process.pid, startedAt, sessionId, slot };
+  const start = withStoreLock(dir, () => {
+    const job = readJobs(dir).find((candidate) => candidate.id === id);
+    if (!job) { log(`${id} not found`); return; }
+    // A pause, resume, removal or competing runner can intervene after a tick. A manual run is
+    // allowed while paused and must never advance the schedule.
+    if (slot !== undefined) {
+      if (!job.enabled) { log(`${id} paused before launch`); return; }
+      const active = readClaim(dir, id, claimMaxAge(job));
+      const since = Math.max(active?.slot ?? 0, readLastRunAt(dir, id, process.pid) ?? 0, job.createdAt, job.resumedAt ?? 0);
+      if (!Number.isSafeInteger(slot) || slot > startedAt || lastDue(job.schedule, slot, since) !== slot) {
+        log(`${id} obsolete or invalid slot ${slot}`);
+        return;
       }
-    } catch (error) {
-      outcome = { status: "error", output: `The runner failed: ${errorText(error)}` };
     }
-    record({ status: outcome.status, output: outcome.output, sessionId });
-    pruneRuns(dir, id);
-    const late = slot !== undefined && startedAt - slot > ON_TIME_MS ? " (catch-up)" : "";
-    notify(`Pi schedule ${id}: ${outcome.status}${late}`, `${basename(job.cwd)} - session ${sessionId.slice(0, 8)}`, preview(outcome.output, 200) || "(no output)");
-    log(`${id} ${outcome.status} session ${sessionId}`);
-  } finally {
-    releaseJob(dir, id);
-  }
+    // Skip, never queue: a slow run must not pile up behind itself.
+    if (!claimJob(dir, id, claim, claimMaxAge(job))) {
+      appendRun(dir, { id, slot, startedAt, endedAt: Date.now(), status: "skipped", output: "Previous run was still in progress." });
+      if (slot !== undefined) writeLastRunAt(dir, id, slot);
+      log(`${id} skipped: previous run still in progress`);
+      return;
+    }
+    try {
+      if (!existsSync(job.cwd)) throw new Error(`Working directory not found: ${job.cwd}`);
+      const argv = [...piCommand(), "-p", "--session-id", sessionId, "--name", `schedule ${id}: ${preview(job.prompt, 40)}`];
+      if (job.model) argv.push("--model", job.model);
+      if (job.tools) argv.push("--tools", job.tools);
+      // `--` ends option parsing. Keep a leading @ from turning the prompt into an attachment.
+      argv.push("--", job.prompt.startsWith("@") ? ` ${job.prompt}` : job.prompt);
+      // Tie the idle-sleep assertion to the runner, even if killed.
+      if (process.platform === "darwin") spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" }).on("error", () => {}).unref();
+      const execution = execute(argv, job.cwd, { ...process.env, PI_SCHEDULE_RUN: id }, job.timeoutSec * 1000, sessionId);
+      if (execution.pid) {
+        try {
+          trackChild(dir, id, claim, execution.pid);
+        } catch (error) {
+          execution.stop({ status: "error", output: `Cannot record launch: ${errorText(error)}` });
+        }
+      }
+      return { job, launched: !!execution.pid, result: execution.result };
+    } catch (error) {
+      const failure: Outcome = { status: "error", output: `The runner failed: ${errorText(error)}` };
+      return { job, launched: false, result: Promise.resolve(failure) };
+    }
+  });
+  if (!start) return;
+  const outcome = await start.result;
+  const finalized = withStoreLock(dir, () => {
+    // Never finalize a replacement's claim, or report twice if a long suspension caused recovery.
+    const owner = readClaim(dir, id, Infinity);
+    if (owner?.pid !== process.pid || owner.sessionId !== sessionId) return false;
+    // Don't recreate history for a job deleted during the run. Leave the claim for recovery if
+    // recording fails: a consumed slot without a record would never be marked finished.
+    if (readJobs(dir).some((job) => job.id === id && job.createdAt === start.job.createdAt)) {
+      const fields = start.launched ? { slot, sessionId } : { retrySlot: slot };
+      appendRun(dir, { id, startedAt, endedAt: Date.now(), ...fields, ...outcome });
+    }
+    releaseJob(dir, id, process.pid, sessionId);
+    return true;
+  });
+  if (!finalized) return;
+  const late = slot !== undefined && startedAt - slot > ON_TIME_MS ? " (catch-up)" : "";
+  const session = start.launched ? `session ${sessionId}` : "not started";
+  notify(`Pi schedule ${id}: ${outcome.status}${late}`, `${basename(start.job.cwd)} - ${session.slice(0, 16)}`, preview(outcome.output, 200));
+  log(`${id} ${outcome.status} ${session}`);
 }
 
 async function main(argv: string[]): Promise<void> {

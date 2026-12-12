@@ -3,17 +3,15 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { pruneSubagentDirs, SubagentManager, type Report, type Worker } from "./manager.ts";
+import { compactionReserveTokens } from "../shared/context-level.ts";
+import { pruneSubagentDirs, SubagentManager, type Report, type Worker, type WorkerUsage } from "./manager.ts";
 import { ROLES, THINKING_LEVELS, validateTasks, type Defaults } from "./tasks.ts";
 import { renderCallLine, renderReports, renderResultText, reportDetails, type ReportDetails } from "./render.ts";
-import { formatReport, formatReports } from "./report.ts";
+import { BATCH_CHARS, REPORT_CHARS, formatReport, formatReports, truncateError } from "./report.ts";
+import { COMMAND_DESCRIPTION, createDelivery, REPORT_TYPE, type PendingDelivery } from "./delivery.ts";
 import { renderWidget, shortModelName, widgetCounts, type WidgetRow } from "./widget.ts";
 
-const REPORT_TYPE = "subagent-report";
-const DELIVERY_DEBOUNCE_MS = 1500;
-const DELIVERY_RETRY_MS = 2000;
-/** Delay before verifying that a `triggerTurn` delivery was accepted by Pi rather than silently rejected. */
-const RECOVERY_CHECK_MS = 3000;
+const LIST_LIMIT = 16;
 /** A manager stashed for /reload that no reloaded instance adopted by then is disposed. */
 const ADOPT_DEADLINE_MS = 60_000;
 /** Finished subagents stay in the widget this long. */
@@ -32,8 +30,9 @@ interface SessionState {
   interrupted: boolean;
   /** Subagents the current parent run (prompt to settlement) started or messaged; Esc stops only these. */
   runOwned: Set<string>;
-  /** Reports completed during a reload detach whose usage still needs `pi.appendUsage()`. */
-  pendingUsage?: Report[];
+  /** Charges received during a reload detach that still need `pi.appendUsage()`. */
+  pendingUsage?: WorkerUsage[];
+  pendingDeliveries?: PendingDelivery[];
 }
 const globals = globalThis as typeof globalThis & { [MANAGERS_KEY]?: Map<string, SessionState>; [SETTINGS_KEY]?: { autoWake: boolean } };
 const detached = globals[MANAGERS_KEY] ??= new Map();
@@ -68,22 +67,27 @@ const parameters = Type.Object({
   seconds: Type.Optional(Type.Number({ minimum: 0, maximum: 1800, description: "wait: max seconds (default 120)" })),
 });
 
-function describe(worker: Worker, pendingReport = false): string {
+function describe(worker: Worker, pendingReport = false, forUser = false): string {
   const thinking = worker.thinking ?? worker.task.thinking;
-  const model = worker.task.model ? ` ${worker.task.model}${thinking ? `:${thinking}` : ""}` : "";
-  const tool = worker.tool ? ` (${worker.tool})` : "";
-  const elapsed = worker.state === "running" && worker.runStarted ? ` ${Math.max(0, Math.round((Date.now() - worker.runStarted) / 1000))}s` : "";
+  const model = forUser && worker.task.model ? ` ${worker.task.model}${thinking ? `:${thinking}` : ""}` : "";
+  const tool = worker.tool ? ` (${worker.tool.slice(0, 48)})` : "";
+  const elapsed = forUser && worker.state === "running" && worker.runStarted ? ` ${Math.max(0, Math.round((Date.now() - worker.runStarted) / 1000))}s` : "";
+  const usage = forUser ? ` ${Math.round(worker.total.tokens / 1000)}k` : "";
   const pending = pendingReport ? " [report pending]" : "";
   const error = worker.state === "failed" && worker.report?.error ? `: ${worker.report.error.replace(/\s+/g, " ").trim().slice(0, 120)}` : "";
-  return `${worker.task.name} ${worker.task.role}${model} ${worker.state}${tool}${elapsed} ${Math.round(worker.total.tokens / 1000)}k${pending}${error}`;
+  return `${worker.task.name} ${worker.task.role}${model} ${worker.state}${tool}${elapsed}${usage}${worker.steerInFlight ? " [send pending]" : ""}${pending}${error}`;
 }
 
-/** Run result: names grouped by state, with the model each resolved to (the caller may have given a fuzzy pattern). A worker that could not launch is already failed. */
-export function formatStarted(workers: readonly Worker[]): string {
+function summarizeNames(names: readonly string[]): string {
+  const extra = names.length - LIST_LIMIT;
+  return names.slice(0, LIST_LIMIT).join(", ") + (extra > 0 ? `, +${extra} more` : "");
+}
+
+/** Resolve explicit model patterns visibly, but don't repeat the parent's model per task. */
+export function formatStarted(workers: readonly Worker[], explicitModels: ReadonlySet<string>): string {
   const label = (worker: Worker) => {
-    // Full provider/id: a fuzzy pattern may match the same id under several providers.
-    const model = worker.task.model;
-    return model ? `${worker.task.name} (${model}${worker.task.thinking ? `:${worker.task.thinking}` : ""})` : worker.task.name;
+    const { name, model, thinking } = worker.task;
+    return model && explicitModels.has(name) ? `${name} (${model}${thinking ? `:${thinking}` : ""})` : name;
   };
   const group = (state: string) => workers.filter((worker) => worker.state === state).map(label).join(", ");
   return [["started", group("running")], ["queued", group("queued")], ["failed", group("failed")]].filter(([, names]) => names).map(([state, names]) => `${state}: ${names}`).join("; ");
@@ -119,111 +123,15 @@ export default function subagents(pi: ExtensionAPI): void {
   let sessionId: string | undefined;
   let interrupted = false;
   let runOwned = new Set<string>();
-  let uiPromptActive = false;
-  let flushTimer: NodeJS.Timeout | undefined;
-  let flushAt = Infinity;
-  const unconfirmed: Array<{ content: string; views: ReportDetails["reports"] }> = [];
-  let recoveryTimer: NodeJS.Timeout | undefined;
+  const delivery = createDelivery(pi, () => ({ manager, ctx, wake: settings.autoWake && !interrupted }));
 
-  const clearRecovery = () => {
-    clearTimeout(recoveryTimer);
-    recoveryTimer = undefined;
-    unconfirmed.length = 0;
-  };
-
-  const confirmDelivery = (content: unknown) => {
-    if (typeof content !== "string" || !unconfirmed.length) return;
-    const index = unconfirmed.findIndex((entry) => entry.content === content);
-    if (index >= 0) unconfirmed.splice(index, 1);
-    if (!unconfirmed.length) { clearTimeout(recoveryTimer); recoveryTimer = undefined; }
-  };
-
-  const scheduleRecovery = () => {
-    if (recoveryTimer || !unconfirmed.length) return;
-    recoveryTimer = setTimeout(() => {
-      recoveryTimer = undefined;
-      if (!unconfirmed.length || !ctx) return;
+  const recordUsage = (report: WorkerUsage | undefined) => {
+    if (!report) return;
+    for (const { provider, model, usage } of report.byModel ?? [report]) {
+      if (!usage || !provider || !model) continue;
       try {
-        // Pre-turn compaction can keep the parent busy past RECOVERY_CHECK_MS; wait until idle.
-        if (!ctx.isIdle()) { scheduleRecovery(); return; }
-        const branch = ctx.sessionManager.getBranch?.();
-        const pending = unconfirmed.splice(0);
-        if (!Array.isArray(branch)) return;
-        for (const entry of pending) {
-          const persisted = branch.some((item) => item.type === "custom_message" && item.customType === REPORT_TYPE && item.content === entry.content);
-          if (!persisted) {
-            pi.sendMessage({ customType: REPORT_TYPE, content: entry.content, display: true, details: { reports: entry.views } satisfies ReportDetails }, { triggerTurn: false });
-          }
-        }
-      } catch { /* stale ctx */ }
-    }, RECOVERY_CHECK_MS);
-    recoveryTimer.unref();
-  };
-
-  const recordUsage = (report: Report | undefined) => {
-    if (!report?.usage || !report.provider || !report.model) return;
-    try {
-      pi.appendUsage?.({
-        kind: "subagent",
-        provider: report.provider,
-        model: report.model,
-        usage: report.usage,
-        note: `${report.name} (${report.state})`,
-      });
-    } catch { /* stale runtime */ }
-  };
-
-  const later = (ms: number) => {
-    const target = Date.now() + ms;
-    if (flushTimer && flushAt <= target) return;
-    clearTimeout(flushTimer);
-    flushAt = target;
-    flushTimer = setTimeout(() => { flushTimer = undefined; flushAt = Infinity; flush(); }, ms);
-    flushTimer.unref();
-  };
-
-  /** Coalesce while other workers are active; flush immediately once nothing else is running. */
-  const scheduleFlush = () => {
-    const current = manager;
-    if (!current?.outbox.length) return;
-    const active = [...current.workers.values()].some((worker) => worker.state === "running" || worker.state === "queued" || worker.steerInFlight);
-    later(active ? DELIVERY_DEBOUNCE_MS : 0);
-  };
-
-  /**
-   * Deliver reports only while the parent is idle and no blocking UI dialog is open.
-   * A message queued into a running parent is dropped when the user presses Esc (Pi
-   * clears its queues), so busy parents keep reports in the outbox until agent_settled
-   * or a later retry.
-   */
-  const flush = () => {
-    const wake = settings.autoWake && !interrupted;
-    const current = manager;
-    if (!current?.outbox.length || !ctx) return;
-    if (uiPromptActive) { later(DELIVERY_RETRY_MS); return; }
-    let idle = false;
-    let cwd: string | undefined;
-    try { idle = ctx.isIdle(); cwd = ctx.cwd; } catch { return; }
-    if (!idle) { later(DELIVERY_RETRY_MS); return; }
-    // Wake once per batch: a run's reports wait until all its subagents finished.
-    const reports = current.take((report) => current.isReady(report));
-    if (!reports.length) return;
-    // One message per batch: simultaneous completions wake the parent once.
-    const { text: content, views } = formatReports(reports, cwd);
-    try {
-      pi.sendMessage({ customType: REPORT_TYPE, content, display: true, details: { reports: views } satisfies ReportDetails }, { triggerTurn: wake });
-    } catch {
-      // Not delivered: the batch goes back to the front of the outbox for the retry.
-      current.outbox.unshift(...reports);
-      later(DELIVERY_RETRY_MS);
-      return;
-    }
-    // `triggerTurn: true` starts a run asynchronously inside Pi and swallows rejections.
-    // Track each wake-up batch until `message_start` confirms it; if Pi stays idle
-    // without persisting the message, fall back to a silent append so reports are not lost.
-    if (wake) {
-      unconfirmed.push({ content, views });
-      scheduleRecovery();
+        pi.appendUsage({ kind: "subagent", provider, model, usage, note: `${report.name} (${report.state})` });
+      } catch { /* stale runtime */ }
     }
   };
 
@@ -233,23 +141,30 @@ export default function subagents(pi: ExtensionAPI): void {
   let lingerTimer: NodeJS.Timeout | undefined;
   // Pi re-renders on every setStatus; skip unchanged text (render runs on each worker event).
   let statusText: string | undefined;
+  // getSettings() copies Pi's settings. Resolve once per selection rather than
+  // per worker per frame; a settings change or reload starts a fresh snapshot.
+  const reserves = new Map<string, number | undefined>();
   const recent = (worker: Worker, now: number) => worker.report !== undefined && worker.finishedAt !== undefined && now - worker.finishedAt < LINGER_MS;
   const rows = (now = Date.now()): WidgetRow[] => [...(manager?.workers.values() ?? [])]
-    .filter((worker) => worker.state === "running" || worker.state === "queued" || recent(worker, now))
+    .filter((worker) => worker.state === "running" || worker.state === "queued" || worker.steerInFlight || recent(worker, now))
     .map((worker) => {
       const [provider, ...id] = (worker.task.model ?? "").split("/");
       const physical = worker.responseModel ? ctx?.modelRegistry.find(worker.responseModel.provider, worker.responseModel.id) : undefined;
       const requested = provider && id.length ? ctx?.modelRegistry.find(provider, id.join("/")) : undefined;
       const model = physical ?? requested;
+      // Pi uses the selected model's reserve and the routed response's window.
+      const selection = worker.task.model ?? "";
+      if (!reserves.has(selection)) reserves.set(selection, compactionReserveTokens(pi, requested));
       return {
         name: worker.task.name,
         role: worker.task.role,
         model: model ? shortModelName(model.name || model.id) : (worker.responseModel?.id || id.join("/") || undefined),
         thinking: worker.thinking ?? worker.task.thinking,
-        state: worker.state === "queued" ? "queued" : worker.state !== "running" ? worker.report!.state : worker.endReason ? "stopping" : "running",
-        tool: worker.tool,
+        state: worker.state === "queued" ? "queued" : worker.endReason ? "stopping" : worker.state === "running" || worker.steerInFlight ? "running" : worker.report!.state,
+        tool: worker.tool ?? (worker.steerInFlight ? "send pending" : undefined),
         contextTokens: worker.contextTokens,
         contextWindow: model?.contextWindow || undefined,
+        compactionReserve: reserves.get(selection),
       };
     });
   const render = () => {
@@ -283,10 +198,11 @@ export default function subagents(pi: ExtensionAPI): void {
 
   // Readiness can also change without a report, e.g. when a queued subagent is stopped.
   const hooks = {
-    changed: () => { render(); scheduleFlush(); },
+    changed: () => { render(); delivery.changed(); },
+    usage: recordUsage,
     report: (report: Report | undefined) => {
       recordUsage(report);
-      scheduleFlush();
+      delivery.changed();
     },
   };
 
@@ -303,8 +219,6 @@ export default function subagents(pi: ExtensionAPI): void {
   pi.on("session_start", (event, current) => {
     ctx = current;
     sessionId = current.sessionManager.getSessionId();
-    uiPromptActive = false;
-    clearRecovery();
     const adopted = detached.get(sessionId);
     detached.delete(sessionId);
     if (event.reason === "reload" && adopted) {
@@ -312,7 +226,7 @@ export default function subagents(pi: ExtensionAPI): void {
       adopted.manager.setHooks(hooks);
       for (const report of adopted.pendingUsage ?? []) recordUsage(report);
       render();
-      flush();
+      delivery.restore(adopted.pendingDeliveries);
     } else {
       interrupted = false;
       runOwned.clear();
@@ -324,22 +238,20 @@ export default function subagents(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (event) => {
-    clearTimeout(flushTimer);
     clearTimeout(lingerTimer);
-    flushTimer = lingerTimer = undefined;
-    flushAt = Infinity;
-    clearRecovery();
-    uiPromptActive = false;
+    lingerTimer = undefined;
+    const pendingDeliveries = delivery.detach();
     const current = manager;
     manager = undefined;
     if (event.reason === "reload" && sessionId && current) {
       // Pi invalidates this ctx before the reloaded extension adopts the manager;
       // detach so worker events in between touch nothing stale, while buffering
-      // completed reports so their usage is still recorded on adoption.
-      const pendingUsage: Report[] = [];
-      current.setHooks({ changed() {}, report(report) { if (report) pendingUsage.push(report); } });
+      // charges (including failed steers) for recording on adoption.
+      const pendingUsage: WorkerUsage[] = [];
+      const buffer = (record: WorkerUsage) => { if (record) pendingUsage.push(record); };
+      current.setHooks({ changed() {}, report: buffer, usage: buffer });
       ctx = undefined;
-      const state: SessionState = { manager: current, interrupted, runOwned, pendingUsage };
+      const state: SessionState = { manager: current, interrupted, runOwned, pendingUsage, pendingDeliveries };
       detached.set(sessionId, state);
       // The reloaded extension may fail to load or be removed; its workers must not run on unseen.
       const id = sessionId;
@@ -362,13 +274,9 @@ export default function subagents(pi: ExtensionAPI): void {
   // Ownership spans a whole run: retries and continuations emit more agent_start
   // events without settling, so only run boundaries reset it.
   pi.on("before_agent_start", (event) => {
+    reserves.clear();
     if (event.messageType === "user") interrupted = false;
   });
-  pi.on("message_start", (event) => {
-    if (event.message.role === "custom" && event.message.customType === REPORT_TYPE) confirmDelivery(event.message.content);
-  });
-  pi.on("ui_prompt_start", () => { uiPromptActive = true; });
-  pi.on("ui_prompt_end", () => { uiPromptActive = false; flush(); });
   pi.on("agent_settled", (event) => {
     if (event.aborted) {
       interrupted = true;
@@ -379,7 +287,7 @@ export default function subagents(pi: ExtensionAPI): void {
       if (stopped.length && ctx?.hasUI) ctx.ui.notify(`Stopped subagents: ${stopped.join(", ")}`, "info");
     }
     runOwned.clear();
-    flush();
+    delivery.flush();
   });
 
   pi.registerMessageRenderer(REPORT_TYPE, (message, { expanded }, theme) => {
@@ -393,11 +301,11 @@ export default function subagents(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagents",
     label: "Subagents",
-    description: "Background Pi subagents. send steers a running subagent or continues a finished one with its history; stop aborts. {report:name} in a task or message inserts that subagent's full latest report.",
-    promptSnippet: "Delegate independent tasks to background Pi subagents",
+    description: "Background Pi subagents. send steers or resumes with history; stop aborts. {report:name} inserts the latest report (4k chars shared). Reports: 1.5k each, 6k total; read full files as needed.",
+    promptSnippet: "Delegate independent tasks in isolated contexts",
     promptGuidelines: [
-      "Use the subagents tool for independent work. Avoid overlapping file edits.",
-      "Reports from one subagents run arrive together as one message; meanwhile continue or end your turn. Use wait only when blocked. Never guess a result; verify reported edits in the diff.",
+      "Use subagents when parallel work or context isolation helps. Avoid overlapping edits.",
+      "Subagents report automatically in batches. Continue or end your turn; wait only when blocked. Never guess results; verify edits in the diff.",
     ],
     parameters,
     // An orchestrating tool: declared to the model, not callable from codemode scripts.
@@ -419,11 +327,19 @@ export default function subagents(pi: ExtensionAPI): void {
         // subagents before any report: there run and send return the reports themselves.
         const oneShot = current.mode === "print" || current.mode === "json";
         // `send` takes `name`, so a model also writes it for wait and stop; ignored there, it would target every subagent.
-        const targets = params.names ?? (params.name ? [params.name] : undefined);
+        const targets = params.names ?? (params.name !== undefined ? [params.name] : undefined);
+        if (params.action === "wait" || params.action === "stop") {
+          const unexpected = params.action === "stop" && Object.keys(params).some((key) => !["action", "name", "names"].includes(key));
+          if (unexpected || (params.names !== undefined && params.name !== undefined) ||
+              (targets !== undefined && (!targets.length || targets.some((name) => !name.trim())))) {
+            throw new Error(`${params.action} takes one name or nonempty names; omit both for all.`);
+          }
+        }
         const waited = async (names: readonly string[], seconds: number, all: boolean) => {
           const { reports, pending } = await workers.wait(names, seconds, signal, all);
-          const { text: body, views } = formatReports(reports, current.cwd);
-          const content = [body || "No new reports.", pending.length ? `pending: ${pending.join(", ")}` : ""].filter(Boolean).join("\n\n");
+          const suffix = pending.length ? `\n\npending: ${summarizeNames(pending)}` : "";
+          const { text: body, views } = formatReports(reports, current.cwd, BATCH_CHARS - suffix.length);
+          const content = (body || "No new reports.") + suffix;
           return text(content, false, { reports: views, pending });
         };
         switch (params.action) {
@@ -441,35 +357,51 @@ export default function subagents(pi: ExtensionAPI): void {
             const tasks = validateTasks(params.tasks, defaults, workers.busyNames());
             const created = workers.spawn(context ? tasks.map((task) => ({ ...task, task: `${context}\n\n${task.task}` })) : tasks);
             for (const worker of created) runOwned.add(worker.task.name);
-            return oneShot ? await waited(created.map((worker) => worker.task.name), ONE_SHOT_WAIT_S, true) : text(formatStarted(created));
+            if (oneShot) return await waited(created.map((worker) => worker.task.name), ONE_SHOT_WAIT_S, true);
+            const explicitModels = new Set(params.tasks.filter((task) => task.model?.trim()).map((task) => task.name));
+            return text(formatStarted(created, explicitModels));
           }
           case "send": {
             if (!params.name || !params.message?.trim()) throw new Error("send requires name and message.");
             workers.get(params.name);
             // Owned before awaiting: Esc during a slow steer reply must still stop it.
+            const owned = runOwned.has(params.name);
             runOwned.add(params.name);
-            const outcome = await workers.send(params.name, params.message, signal);
+            let outcome;
+            try {
+              outcome = await workers.send(params.name, params.message, signal);
+            } catch (error) {
+              // A rejected send (e.g. unknown report reference) must not give
+              // this run ownership of a previous run's background work.
+              if (!owned) runOwned.delete(params.name);
+              throw error;
+            }
             return oneShot ? await waited([params.name], ONE_SHOT_WAIT_S, true) : text(`${params.name}: ${outcome}`);
           }
           case "wait":
             return await waited(targets ?? [], params.seconds ?? 120, params.all === true);
           case "stop": {
             const stopped = workers.stop(targets ?? [...workers.workers.keys()]);
-            return text(stopped.length ? `stopping: ${stopped.join(", ")}` : "Nothing to stop.");
+            return text(stopped.length ? `stopping: ${summarizeNames(stopped)}` : "Nothing to stop.");
           }
           case "list": {
             const held = new Set(workers.outbox.map((report) => report.sessionId));
-            return text([...workers.workers.values()].map((worker) => describe(worker, held.has(worker.sessionId))).join("\n") || "No subagents.");
+            const busy = workers.busyNames();
+            const rank = (worker: Worker) => busy.has(worker.task.name) ? 0 : held.has(worker.sessionId) ? 1 : 2;
+            const ordered = [...workers.workers.values()].sort((a, b) => rank(a) - rank(b) || (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+            const lines = ordered.slice(0, LIST_LIMIT).map((worker) => describe(worker, held.has(worker.sessionId)));
+            if (ordered.length > LIST_LIMIT) lines.push(`+${ordered.length - LIST_LIMIT} more`);
+            return text(lines.join("\n") || "No subagents.");
           }
         }
       } catch (error) {
-        return text(error instanceof Error ? error.message : String(error), true);
+        return text(truncateError(error instanceof Error ? error.message : String(error)), true);
       }
     },
   });
 
   pi.registerCommand("subagents", {
-    description: "List subagents; show <name>; stop [name|all]; auto on|off (wake on reports)",
+    description: COMMAND_DESCRIPTION,
     getArgumentCompletions: (prefix) => {
       const names = [...(manager?.workers.keys() ?? [])];
       const trimmed = prefix.trim();
@@ -489,8 +421,9 @@ export default function subagents(pi: ExtensionAPI): void {
       return null;
     },
     handler: async (args, current) => {
-      ctx = current;
       const [command, value] = args.trim().split(/\s+/);
+      if (command === "deliver") return delivery.deliver(value, current); // One-use internal wake ticket.
+      ctx = current;
       if (command === "auto" && (value === "on" || value === "off")) {
         settings.autoWake = value === "on";
         current.ui.notify(`Subagent reports ${settings.autoWake ? "wake the agent" : "wait for your next prompt"}.`, "info");
@@ -506,8 +439,8 @@ export default function subagents(pi: ExtensionAPI): void {
         if (!value) { current.ui.notify("Usage: /subagents show <name>", "warning"); return; }
         const worker = manager?.workers.get(value);
         if (!worker) { current.ui.notify(`No subagent named "${value}".`, "error"); return; }
-        if (!worker.report) { current.ui.notify(`${describe(worker)}\nNo finished report yet.`, "info"); return; }
-        const summary = formatReport(worker.report, 1500, current.cwd);
+        if (!worker.report) { current.ui.notify(`${describe(worker, false, true)}\nNo finished report yet.`, "info"); return; }
+        const summary = formatReport(worker.report, REPORT_CHARS, current.cwd);
         const pathLine = worker.report.path ? `\npath: ${worker.report.path}` : "";
         current.ui.notify(`${summary}${pathLine}`, "info");
         return;
@@ -515,7 +448,7 @@ export default function subagents(pi: ExtensionAPI): void {
       if (command) { current.ui.notify("Usage: /subagents [show <name> | stop [name|all] | auto on|off]", "warning"); return; }
       // Cost is shown here only: the user sees it, and the model does not pay for it in every report.
       const held = new Set((manager?.outbox ?? []).map((report) => report.sessionId));
-      const lines = [...(manager?.workers.values() ?? [])].map((worker) => `${describe(worker, held.has(worker.sessionId))} $${worker.total.cost.toFixed(2)}`);
+      const lines = [...(manager?.workers.values() ?? [])].map((worker) => `${describe(worker, held.has(worker.sessionId), true)} $${worker.total.cost.toFixed(2)}`);
       current.ui.notify(`${lines.join("\n") || "No subagents."}\nauto-wake: ${settings.autoWake ? "on" : "off"}`, "info");
     },
   });
